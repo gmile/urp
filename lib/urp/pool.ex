@@ -54,8 +54,8 @@ defmodule URP.Pool do
           finished = System.monotonic_time()
           {result, %{queue_time: started - requested, service_time: finished - started}}
         catch
-          :exit, {:timeout, _call} -> {{:error, :timeout}, %{}}
-          :exit, _reason -> {{:error, :unavailable}, %{}}
+          :exit, {:timeout, _call} -> {{:error, URP.Error.exception(reason: :timeout)}, %{}}
+          :exit, _reason -> {{:error, URP.Error.exception(reason: :unavailable)}, %{}}
         end
 
       {result, measurements, Map.put(meta, :result, elem(result, 0))}

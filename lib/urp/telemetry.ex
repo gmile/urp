@@ -45,9 +45,9 @@ defmodule URP.Telemetry do
   waiting. Measurements contain `:duration`, the time since the caller's
   `:timeout` ran out, in `:native` units. Metadata contains `:host`,
   `:address`, `:port` and `:result`: `:ok` when what the job left behind was
-  released and the connection takes its next job, or `{:error, reason}` when
-  the connection was lost and reconnects — `{:error, :timeout}` if `soffice`
-  said nothing for the whole `:drain_timeout`.
+  released and the connection takes its next job, or `{:error, %URP.Error{}}`
+  when the connection was lost and reconnects — with `reason: :timeout` if
+  `soffice` said nothing for the whole `:drain_timeout`.
 
   ## Example handler
 

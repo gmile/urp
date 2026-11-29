@@ -285,18 +285,15 @@ defmodule URP.Connection do
           {:keep, {:ok, conn}} ->
             {:ok, conn}
 
-          {_fate, {:error, reason}} ->
+          {_fate, {:error, error}} ->
             :gen_tcp.close(sock)
-            {:error, "handshake failed: #{describe(reason)}"}
+            {:error, "handshake failed: #{Exception.message(error)}"}
         end
 
       {:error, reason} ->
-        {:error, "connection failed: #{describe(reason)}"}
+        {:error, "connection failed: #{Exception.message(URP.Error.exception(reason: reason))}"}
     end
   end
-
-  defp describe(reason) when is_binary(reason), do: reason
-  defp describe(reason), do: Exception.message(URP.SocketError.exception(reason: reason))
 
   ## Jobs
 
@@ -305,15 +302,17 @@ defmodule URP.Connection do
   defp attempt(fun) do
     {:keep, {:ok, fun.()}}
   rescue
-    e in URP.Error -> {:keep, {:error, e.message}}
-    e in URP.SocketError -> {:drop, {:error, state().failure || e.reason}}
+    e in URP.Error ->
+      if e.reason in [:uno, :io],
+        do: {:keep, {:error, e}},
+        else: {:drop, {:error, state().failure || e}}
   catch
     :throw, :abandoned ->
-      {:keep, {:error, :timeout}}
+      {:keep, {:error, URP.Error.exception(reason: :timeout)}}
 
     kind, reason ->
       Logger.error(Exception.format(kind, reason, __STACKTRACE__))
-      {:drop, {:error, :protocol_error}}
+      {:drop, {:error, URP.Error.exception(reason: :protocol_error)}}
   end
 
   defp report_drain(data, deadline, fate, result) do
@@ -334,7 +333,7 @@ defmodule URP.Connection do
   defp query_interface(conn, oid, interface) do
     if not MapSet.member?(state().queried, {oid, interface}) do
       if conn |> invoke(oid, @interface, 0, type: interface) |> read(:any) == nil do
-        raise URP.Error, "queryInterface returned void for #{interface}"
+        raise URP.Error, reason: :uno, message: "queryInterface returned void for #{interface}"
       end
 
       update(&%{&1 | queried: MapSet.put(&1.queried, {oid, interface})})
@@ -350,9 +349,12 @@ defmodule URP.Connection do
     P.send_frame(conn.sock, P.request(function, interface, oid, conn.tid, args))
     await_reply(conn)
   rescue
-    e in URP.SocketError ->
-      :gen_tcp.close(conn.sock)
-      update(&%{&1 | failure: &1.failure || e.reason})
+    e in URP.Error ->
+      if e.reason not in [:uno, :io] do
+        :gen_tcp.close(conn.sock)
+        update(&%{&1 | failure: &1.failure || e})
+      end
+
       reraise e, __STACKTRACE__
   end
 
@@ -377,7 +379,7 @@ defmodule URP.Connection do
   defp await_reply(conn) do
     case recv_message(conn) do
       {:reply, body} -> body
-      {:exception, message} -> raise URP.Error, message
+      {:exception, message} -> raise URP.Error, reason: :uno, message: message
       {:request, 2} -> await_reply(conn)
     end
   end

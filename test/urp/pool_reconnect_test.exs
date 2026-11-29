@@ -134,7 +134,7 @@ defmodule URP.PoolReconnectTest do
        backoff_max: 30}
     )
 
-    assert {:error, :timeout} =
+    assert {:error, %URP.Error{reason: :timeout}} =
              URP.Pool.run(pool_name, :version, [timeout: 20], &URP.Bridge.version/1)
 
     assert_receive {:telemetry_event, [:urp, :call, :start], %{system_time: system_time},

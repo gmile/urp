@@ -11,7 +11,7 @@ defmodule URP.Test do
   The stub is called with the input and options `convert/2` was given, after
   the options have been checked, and what it returns is what `convert/2`
   returns: `{:ok, path}`, `{:ok, bytes}` or `:ok` to match the `:output` asked
-  for, or `{:error, reason}`.
+  for, or `{:error, %URP.Error{}}`.
 
   A stub belongs to the process that set it, so async tests are safe. Tasks
   started by that process use it too; a process started some other way has to

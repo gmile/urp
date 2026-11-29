@@ -19,7 +19,9 @@ defmodule URP.Sink do
         {:file, fd}
 
       {:error, reason} ->
-        raise URP.Error, "could not open output #{path}: #{:file.format_error(reason)}"
+        raise URP.Error,
+          reason: :io,
+          message: "could not open output #{path}: #{:file.format_error(reason)}"
     end
   end
 
@@ -29,8 +31,13 @@ defmodule URP.Sink do
 
   def write({:file, fd} = sink, chunk) do
     case :file.write(fd, chunk) do
-      :ok -> sink
-      {:error, reason} -> raise URP.Error, "could not write output: #{:file.format_error(reason)}"
+      :ok ->
+        sink
+
+      {:error, reason} ->
+        raise URP.Error,
+          reason: :io,
+          message: "could not write output: #{:file.format_error(reason)}"
     end
   end
 
@@ -39,7 +46,9 @@ defmodule URP.Sink do
     sink
   catch
     kind, reason ->
-      raise URP.Error, "output sink failed: #{Exception.format_banner(kind, reason)}"
+      raise URP.Error,
+        reason: :io,
+        message: "output sink failed: #{Exception.format_banner(kind, reason)}"
   end
 
   @doc "Close the sink. Returns the bytes written to memory, or `:ok`."
