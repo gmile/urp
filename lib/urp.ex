@@ -54,12 +54,12 @@ defmodule URP do
         {:error, %URP.Error{reason: reason}} -> {:unavailable, reason}
       end
 
-  The functions ending in `!` return the bare result and raise `URP.Error`.
+  `convert!/2` returns the bare result and raises `URP.Error`.
 
   ## Diagnostics
 
-  `version/1`, `locale/1`, `services/1`, `filters/1` and `types/1` ask
-  `soffice` about itself. Each takes `:pool` and `:timeout`.
+  `version/1` and `filters/1` ask `soffice` about itself. Each takes `:pool`
+  and `:timeout`.
 
   ## Testing
 
@@ -81,41 +81,9 @@ defmodule URP do
   @spec version(keyword()) :: {:ok, String.t()} | {:error, error()}
   def version(opts \\ []), do: query(:version, opts)
 
-  @doc "The soffice locale, such as `\"en-US\"`, or `\"\"` if none is configured."
-  @spec locale(keyword()) :: {:ok, String.t()} | {:error, error()}
-  def locale(opts \\ []), do: query(:locale, opts)
-
-  @doc "Every service registered in soffice, such as `\"com.sun.star.frame.Desktop\"`."
-  @spec services(keyword()) :: {:ok, [String.t()]} | {:error, error()}
-  def services(opts \\ []), do: query(:services, opts)
-
   @doc "Every filter soffice knows, such as `\"writer_pdf_Export\"`; any can be passed as `:filter`."
   @spec filters(keyword()) :: {:ok, [String.t()]} | {:error, error()}
   def filters(opts \\ []), do: query(:filters, opts)
-
-  @doc "Every document type soffice detects, such as `\"writer8\"`."
-  @spec types(keyword()) :: {:ok, [String.t()]} | {:error, error()}
-  def types(opts \\ []), do: query(:types, opts)
-
-  @doc "Like `version/1` but raises on error."
-  @spec version!(keyword()) :: String.t()
-  def version!(opts \\ []), do: opts |> version() |> unwrap!()
-
-  @doc "Like `locale/1` but raises on error."
-  @spec locale!(keyword()) :: String.t()
-  def locale!(opts \\ []), do: opts |> locale() |> unwrap!()
-
-  @doc "Like `services/1` but raises on error."
-  @spec services!(keyword()) :: [String.t()]
-  def services!(opts \\ []), do: opts |> services() |> unwrap!()
-
-  @doc "Like `filters/1` but raises on error."
-  @spec filters!(keyword()) :: [String.t()]
-  def filters!(opts \\ []), do: opts |> filters() |> unwrap!()
-
-  @doc "Like `types/1` but raises on error."
-  @spec types!(keyword()) :: [String.t()]
-  def types!(opts \\ []), do: opts |> types() |> unwrap!()
 
   defp query(operation, opts) do
     {pool, opts} = opts |> NimbleOptions.validate!(@query_options) |> Keyword.pop(:pool)

@@ -76,7 +76,7 @@ defmodule URP.LeaseTest do
 
       tasks =
         for {n, pool} <- [{n1, :p1}, {n2, :p1}, {n1, :p1}, {n2, :p2}, {n1, :p2}],
-            do: Task.async(fn -> :erpc.call(n, URP, :services, [[pool: pool]]) end)
+            do: Task.async(fn -> :erpc.call(n, URP, :filters, [[pool: pool]]) end)
 
       assert Enum.all?(Task.await_many(tasks, 10_000), &(&1 == {:ok, ["a", "b"]}))
       assert {%{"c1" => 1, "c2" => 1}, 2} = FakeSoffice.peak_concurrency(5)

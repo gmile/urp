@@ -28,8 +28,6 @@ defmodule URP.UNO do
     create_instance_with_arguments_and_context:
       {"com.sun.star.lang.XMultiComponentFactory", 4, [:string, {:sequence, :any}, @context],
        @object},
-    get_available_service_names:
-      {"com.sun.star.lang.XMultiComponentFactory", 5, [], {:sequence, :string}},
     # XMultiServiceFactory
     create_instance_with_arguments:
       {"com.sun.star.lang.XMultiServiceFactory", 4, [:string, {:sequence, :any}], @object},
