@@ -23,9 +23,20 @@ defmodule URP.PoolTest do
 
   test "validates pool options on start" do
     assert_raise NimbleOptions.ValidationError, fn -> URP.start_link(pool_size: 0) end
+    assert_raise NimbleOptions.ValidationError, fn -> URP.start_link(pool_size: :bad) end
+    assert_raise NimbleOptions.ValidationError, fn -> URP.start_link(dns_refresh_interval: 0) end
     assert_raise NimbleOptions.ValidationError, fn -> URP.start_link(max_queue_size: -1) end
     assert_raise NimbleOptions.ValidationError, fn -> URP.start_link(unknown: true) end
     assert_raise NimbleOptions.ValidationError, fn -> URP.start_link(port: "2002") end
+
+    assert {:ok, validated} =
+             NimbleOptions.validate(
+               [pool_size: :auto, dns_refresh_interval: :infinity],
+               Pool.options_schema()
+             )
+
+    assert validated[:pool_size] == :auto
+    assert validated[:dns_refresh_interval] == :infinity
   end
 
   test "a job goes to a connection that is ready, which answers its caller", %{pool: pool} do
@@ -222,5 +233,37 @@ defmodule URP.PoolTest do
 
     GenServer.reply(from, :done)
     assert_receive {^ref, :done}
+  end
+
+  describe "resolve/1 and desired_targets/3" do
+    test "parses IPv4 and IPv6 literals directly and returns :error for unknown hosts" do
+      assert Pool.resolve("127.0.0.1") == {:ok, [{127, 0, 0, 1}]}
+      assert Pool.resolve("::1") == {:ok, [{0, 0, 0, 0, 0, 0, 0, 1}]}
+      assert Pool.resolve("urp-pool.invalid") == :error
+    end
+
+    test ":auto assigns one connection per resolved address" do
+      a = {10, 0, 0, 1}
+      b = {10, 0, 0, 2}
+      c = {10, 0, 0, 3}
+
+      assert Pool.desired_targets([a], :auto, %{}) == %{a => 1}
+      assert Pool.desired_targets([a, b, c], :auto, %{a => 1}) == %{a => 1, b => 1, c => 1}
+    end
+
+    test "integer pool_size spreads evenly and replaces removed IPs without collision" do
+      a = {10, 0, 0, 1}
+      b = {10, 0, 0, 2}
+      c = {10, 0, 0, 3}
+
+      # Initial spread of 3 connections across 2 addresses.
+      assert Pool.desired_targets([b, c], 3, %{}) == %{b => 2, c => 1}
+
+      # Replacing c with a (which sorts before b) keeps b at 1 and assigns a => 1.
+      assert Pool.desired_targets([a, b], 2, %{b => 1, c => 1}) == %{a => 1, b => 1}
+
+      # Preserves currently held addresses when pool_size < length(addrs) to avoid churn.
+      assert Pool.desired_targets([a, b, c], 2, %{b => 1, c => 1}) == %{b => 1, c => 1}
+    end
   end
 end
