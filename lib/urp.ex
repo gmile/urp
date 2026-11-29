@@ -25,9 +25,11 @@ defmodule URP do
       URP.convert(path, filter: "calc_pdf_Export", pool: MyApp.CalcURP)
 
   If a pool's `:host` resolves to several addresses, its connections are spread
-  over them. URP runs at most one job at a time against any given `soffice`
-  process, across pools on the same node and across connected Erlang nodes;
-  connections and document I/O stay local to each node.
+  evenly across them and reconciled automatically as DNS changes (set
+  `pool_size: :auto` to maintain one connection per resolved address as pods
+  scale up or down). URP runs at most one job at a time against any given
+  `soffice` process, across pools on the same node and across connected Erlang
+  nodes; connections and document I/O stay local to each node.
 
   ## Calls that outlive `:timeout`
 
