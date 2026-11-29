@@ -23,8 +23,8 @@ sample3.docx: 34375 bytes in, 93349 bytes out, writer_pdf_Export
          0.54        34617           64  XMultiComponentFactory.createInstanceWithArgumentsAndContext("com.sun.star.io.SequenceInputStream", [<34375 bytes>], <object>)
         30.95          280           12  XComponentLoader.loadComponentFromURL("private:stream", "_blank", 0, [Hidden: true, InputStream: <object>])
          0.27          211           64  XMultiComponentFactory.createInstanceWithContext("com.sun.star.io.Pipe", <object>)
-         0.20          155           15  XInterface.queryInterface(XStorable2)
-        12.53          285            9  XStorable2.storeToURL("private:stream", [FilterName: "writer_pdf_Export", OutputStream: <object>])
+         0.20          155           15  XInterface.queryInterface(XStorable)
+        12.53          285            9  XStorable.storeToURL("private:stream", [FilterName: "writer_pdf_Export", OutputStream: <object>])
          0.25          154           15  XInterface.queryInterface(XInputStream)
          0.21          123           13  XInputStream.available()
          0.34          127        93367  XInputStream.readBytes(93349)
@@ -39,7 +39,7 @@ Read top to bottom, that is the whole of a conversion:
 | `createInstanceWithArgumentsAndContext` | the document is sent, and `soffice` makes a stream over its bytes |
 | `loadComponentFromURL` | `soffice` loads it from that stream |
 | `createInstanceWithContext` | `soffice` makes a pipe in its memory for the result |
-| `queryInterface(XStorable2)`, `storeToURL` | and exports the document into it |
+| `queryInterface(XStorable)`, `storeToURL` | and exports the document into it |
 | `queryInterface(XInputStream)`, `available`, `readBytes` | the result is read back out of the pipe |
 | `dispose` | the document is closed |
 

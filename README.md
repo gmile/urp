@@ -10,7 +10,7 @@ no Python, no wrappers, no sidecars.
 ## Installation
 
 ```elixir
-{:urp, "~> 0.12"}
+{:urp, "~> 0.13"}
 ```
 
 ## Prerequisites
@@ -23,8 +23,19 @@ soffice --headless --norestore --accept="socket,host=127.0.0.1,port=2002,tcpNoDe
 
 ## Usage
 
+Add `URP` to your application's supervision tree:
+
 ```elixir
-# a file path or {:binary, bytes} in; a path, :binary or a function out
+# lib/my_app/application.ex
+children = [
+  {URP, host: "soffice", port: 2002, pool_size: 1}
+]
+```
+
+Then convert documents from anywhere in the node:
+
+```elixir
+# a file path or {:binary, bytes} in; :binary (default) or a file path out
 {:ok, "/path/to/output.pdf"} =
   URP.convert("/path/to/input.docx",
     filter: "writer_pdf_Export",
@@ -32,7 +43,7 @@ soffice --headless --norestore --accept="socket,host=127.0.0.1,port=2002,tcpNoDe
     output: "/path/to/output.pdf"
   )
 
-{:ok, markdown} = URP.convert({:binary, docx_bytes}, filter: "Markdown", output: :binary)
+{:ok, markdown} = URP.convert({:binary, docx_bytes}, filter: "Markdown")
 
 {:ok, "26.2.0.3"} = URP.version()
 {:ok, filters}    = URP.filters()
@@ -40,17 +51,20 @@ soffice --headless --norestore --accept="socket,host=127.0.0.1,port=2002,tcpNoDe
 
 See `URP.convert/2` for all options ([filter names](https://help.libreoffice.org/latest/en-US/text/shared/guide/convertfilters.html),
 [FilterData properties](https://wiki.documentfoundation.org/Macros/Python_Guide/PDF_export_filter_data)),
-and the `URP` module documentation for configuration, errors and what happens
+and the `URP` module documentation for pool options, errors and what happens
 to a conversion that outlives its timeout.
 
-### Configuration
+### Named pools
+
+Start several pools under distinct `:name`s and select one with `:pool`:
 
 ```elixir
-# config/runtime.exs
-config :urp, :default,
-  host: "soffice",
-  port: 2002,
-  pool_size: 1
+children = [
+  {URP, name: MyApp.WriterURP, host: "soffice-writer"},
+  {URP, name: MyApp.CalcURP, host: "soffice-calc"}
+]
+
+{:ok, pdf} = URP.convert(path, filter: "calc_pdf_Export", pool: MyApp.CalcURP)
 ```
 
 > #### pool_size and clustering {: .warning}
