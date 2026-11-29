@@ -20,9 +20,14 @@ defmodule URP.Queue do
   def ready(queue, soffice_id \\ make_ref()),
     do: GenServer.cast(queue, {:ready, soffice_id, self()})
 
+  # Synchronous so an idle connection is guaranteed removed before reconnecting.
   @doc "Tell `queue` that the calling connection dropped and is no longer busy."
   @spec release(GenServer.server()) :: :ok
-  def release(queue), do: GenServer.call(queue, {:release, self()})
+  def release(queue) do
+    GenServer.call(queue, {:release, self()})
+  catch
+    :exit, _ -> :ok
+  end
 
   @doc "Release the calling connection and put an unstarted job back at the front of `queue`."
   @spec requeue(GenServer.server(), GenServer.from(), job()) :: :ok
@@ -39,8 +44,17 @@ defmodule URP.Queue do
 
   @impl GenServer
   def init(nil) do
-    Lease.subscribe()
-    {:ok, %{jobs: :queue.new(), ready: [], held: %{}, monitors: %{}, watching: %{}}}
+    {:ok,
+     %{
+       jobs: :queue.new(),
+       ready: [],
+       held: %{},
+       monitors: %{},
+       watching: %{},
+       waiting_sids: %{},
+       yielded: %{},
+       retrying: false
+     }}
   end
 
   @impl GenServer
@@ -54,10 +68,10 @@ defmodule URP.Queue do
   end
 
   @impl GenServer
-  def handle_cast({:ready, soffice_id, pid}, state) do
+  def handle_cast({:ready, sid, pid}, state) do
     state = release_held(state, pid)
     monitors = Map.put_new_lazy(state.monitors, pid, fn -> Process.monitor(pid) end)
-    ready = Enum.reject(state.ready, &match?({^pid, _}, &1)) ++ [{pid, soffice_id}]
+    ready = Enum.reject(state.ready, &match?({^pid, _}, &1)) ++ [{pid, sid}]
     {:noreply, dispatch(%{state | ready: ready, monitors: monitors})}
   end
 
@@ -67,77 +81,135 @@ defmodule URP.Queue do
   end
 
   @impl GenServer
-  def handle_info(:lease_released, state), do: {:noreply, dispatch(state)}
+  def handle_info({:lease_released, _sid}, state), do: {:noreply, dispatch(state)}
+
+  def handle_info({:unyield, sid}, state),
+    do: {:noreply, dispatch(%{state | yielded: Map.delete(state.yielded, sid)})}
+
+  def handle_info(:retry_dispatch, state),
+    do: {:noreply, dispatch(%{state | retrying: false})}
 
   def handle_info({:DOWN, ref, :process, pid, _reason}, state) do
     cond do
       state.monitors[pid] == ref ->
         ready = Enum.reject(state.ready, &match?({^pid, _}, &1))
-        held = Map.delete(state.held, pid)
-        {:noreply, %{state | ready: ready, held: held, monitors: Map.delete(state.monitors, pid)}}
+
+        held =
+          case Map.pop(state.held, pid) do
+            {nil, held} ->
+              held
+
+            {{_sid, from, started}, held} ->
+              GenServer.reply(from, {{:error, URP.Error.exception(reason: :closed)}, started})
+              held
+          end
+
+        state = %{state | ready: ready, held: held, monitors: Map.delete(state.monitors, pid)}
+        {:noreply, dispatch(state, pid)}
 
       state.watching[pid] == ref ->
-        {:noreply, dispatch(%{state | watching: Map.delete(state.watching, pid)})}
+        {:noreply, dispatch(%{state | watching: Map.delete(state.watching, pid)}, pid)}
 
       true ->
         {:noreply, state}
     end
   end
 
-  defp dispatch(state) do
+  defp dispatch(state, dead \\ nil) do
     case :queue.out(state.jobs) do
-      {:empty, _jobs} ->
-        for {_pid, ref} <- state.watching, do: Process.demonitor(ref, [:flush])
-        %{state | watching: %{}}
+      {:empty, _} ->
+        sync_watches(state, [], dead)
 
-      {{:value, {from, job}}, jobs} ->
-        if expired?(job.deadline) do
-          dispatch(%{state | jobs: jobs})
+      {{:value, item}, jobs} ->
+        if not live_job?(item) do
+          dispatch(%{state | jobs: jobs}, dead)
         else
-          case take_ready(state.ready, [], state.watching) do
-            {:ok, pid, sid, ready, watching} ->
+          case take_ready(state.ready, [], state.yielded, []) do
+            {:ok, pid, sid, ready} ->
+              {from, job} = item
               send(pid, {:job, from, job})
-              held = Map.put(state.held, pid, sid)
-              dispatch(%{state | jobs: jobs, ready: ready, held: held, watching: watching})
+              held = Map.put(state.held, pid, {sid, from, System.monotonic_time()})
+              dispatch(%{state | jobs: jobs, ready: ready, held: held}, dead)
 
-            {:none, ready, watching} ->
-              %{state | ready: ready, watching: watching}
+            {:none, ready, blocked} ->
+              live_jobs = :queue.filter(&live_job?/1, :queue.in_r(item, jobs))
+              sync_watches(%{state | jobs: live_jobs, ready: ready}, blocked, dead)
           end
         end
     end
   end
 
-  defp take_ready([], seen, watching), do: {:none, Enum.reverse(seen), watching}
+  defp live_job?({{caller, _}, job}),
+    do: not expired?(job.deadline) and (node(caller) != node() or Process.alive?(caller))
 
-  defp take_ready([{pid, sid} = entry | rest], seen, watching) do
+  defp take_ready([], seen, _yielded, blocked), do: {:none, Enum.reverse(seen), blocked}
+
+  defp take_ready([{pid, sid} = entry | rest], seen, yielded, blocked) do
     cond do
       not Process.alive?(pid) ->
-        take_ready(rest, seen, watching)
+        take_ready(rest, seen, yielded, blocked)
+
+      is_map_key(yielded, sid) ->
+        take_ready(rest, [entry | seen], yielded, blocked)
 
       true ->
         case Lease.acquire(sid, pid) do
-          :ok ->
-            {:ok, pid, sid, Enum.reverse(seen, rest), watching}
-
-          {:busy, holder} ->
-            watching =
-              if is_pid(holder),
-                do: Map.put_new_lazy(watching, holder, fn -> Process.monitor(holder) end),
-                else: watching
-
-            take_ready(rest, [entry | seen], watching)
+          :ok -> {:ok, pid, sid, Enum.reverse(seen, rest)}
+          {:busy, holder} -> take_ready(rest, [entry | seen], yielded, [{sid, holder} | blocked])
         end
     end
   end
 
   defp release_held(state, pid) do
     case Map.pop(state.held, pid) do
-      {nil, _held} ->
+      {nil, _} ->
         state
 
-      {sid, held} ->
-        Lease.release(sid, pid)
-        %{state | held: held}
+      {{sid, _from, _started}, held} ->
+        state = %{state | held: held}
+
+        case Lease.release(sid, pid) do
+          :none ->
+            state
+
+          _ when is_map_key(state.yielded, sid) ->
+            state
+
+          where ->
+            if where == :local,
+              do: send(self(), {:unyield, sid}),
+              else: Process.send_after(self(), {:unyield, sid}, 5)
+
+            %{state | yielded: Map.put(state.yielded, sid, true)}
+        end
     end
+  end
+
+  defp sync_watches(state, blocked, dead) do
+    sids = Map.new(blocked, fn {sid, _} -> {sid, true} end)
+
+    {holders, retry?} =
+      Enum.reduce(blocked, {%{}, false}, fn
+        {_, pid}, {h, r} when is_pid(pid) and pid != dead ->
+          if node(pid) != node() or Process.alive?(pid),
+            do: {Map.put(h, pid, true), r},
+            else: {h, true}
+
+        _, {h, _} ->
+          {h, true}
+      end)
+
+    for {sid, _} <- state.waiting_sids, not is_map_key(sids, sid), do: Lease.unwatch(sid)
+    for {sid, _} <- sids, not is_map_key(state.waiting_sids, sid), do: Lease.watch(sid)
+
+    for {pid, ref} <- state.watching,
+        not is_map_key(holders, pid),
+        do: Process.demonitor(ref, [:flush])
+
+    watching =
+      Map.new(holders, fn {pid, _} -> {pid, state.watching[pid] || Process.monitor(pid)} end)
+
+    if retry? and not state.retrying, do: Process.send_after(self(), :retry_dispatch, 10)
+    %{state | watching: watching, waiting_sids: sids, retrying: state.retrying or retry?}
   end
 end

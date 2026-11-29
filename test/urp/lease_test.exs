@@ -6,25 +6,42 @@ defmodule URP.LeaseTest do
 
   test "leases a soffice to one connection at a time and releases on owner exit" do
     sid = "soffice-#{System.unique_integer([:positive])}"
-    Lease.subscribe()
+    other_sid = "soffice-other-#{System.unique_integer([:positive])}"
+    test = self()
 
-    c1 = spawn(fn -> Process.sleep(:infinity) end)
-    c2 = spawn_link(fn -> Process.sleep(:infinity) end)
+    spawn_link(fn ->
+      Lease.watch(sid)
+      send(test, :watching)
+
+      receive do
+        msg -> send(test, {:watched, msg})
+      end
+    end)
+
+    assert_receive :watching
+
+    c1 = spawn(fn -> receive do: (:never -> :ok) end)
+    c2 = spawn_link(fn -> receive do: (:never -> :ok) end)
 
     assert :ok = Lease.acquire(sid, c1)
     assert {:busy, ^c1} = Lease.acquire(sid, c2)
 
-    # Non-holder release is ignored; holder release wakes subscribers.
-    assert :ok = Lease.release(sid, c2)
+    # Non-holder release is ignored; releasing an unrelated sid does not wake watcher.
+    assert :none = Lease.release(sid, c2)
+    assert :ok = Lease.acquire(other_sid, c2)
+    assert :none = Lease.release(other_sid, c2)
+    refute_receive {:watched, _}, 20
     assert {:busy, ^c1} = Lease.acquire(sid, c2)
-    assert :ok = Lease.release(sid, c1)
-    assert_receive :lease_released
+
+    # Holder release wakes only queues watching that sid.
+    assert :local = Lease.release(sid, c1)
+    assert_receive {:watched, {:lease_released, ^sid}}
 
     # Crashing holder releases automatically.
     assert :ok = Lease.acquire(sid, c1)
     Process.exit(c1, :kill)
     assert eventually(fn -> Lease.acquire(sid, c2) == :ok end)
-    assert :ok = Lease.release(sid, c2)
+    assert :none = Lease.release(sid, c2)
   end
 
   describe "cluster" do
@@ -113,7 +130,79 @@ defmodule URP.LeaseTest do
       # Stopping n1 releases the lease so n2 can acquire it.
       :peer.stop(p1)
       assert eventually(fn -> :peer.call(p2, Lease, :acquire, [sid, c2]) == :ok end)
-      assert :ok = :peer.call(p2, Lease, :release, [sid, c2])
+      assert :none = :peer.call(p2, Lease, :release, [sid, c2])
+    end
+
+    test "does not starve a remote node under sustained local contention" do
+      port =
+        FakeSoffice.start([nil, nil | List.duplicate(:gate, 5)], oid: "fair-sid", notify: self())
+
+      {_p1, n1} = start_peer(:fair_a)
+      {_p2, n2} = start_peer(:fair_b)
+      assert :erpc.call(n1, Node, :connect, [n2]) == true
+
+      for n <- [n1, n2] do
+        :erpc.call(n, Application, :put_env, [
+          :urp,
+          :pools,
+          [fair: [host: "127.0.0.1", port: port, pool_size: 1, backoff_initial: 10]]
+        ])
+      end
+
+      # Warm up both nodes so connections are ready on the same soffice.
+      assert {:ok, _} = :erpc.call(n1, URP, :filters, [[pool: :fair]])
+      assert {:ok, _} = :erpc.call(n2, URP, :filters, [[pool: :fair]])
+
+      test = self()
+
+      n1_tasks =
+        for i <- 1..4 do
+          Task.async(fn ->
+            res = :erpc.call(n1, URP, :filters, [[pool: :fair]])
+            send(test, {:done, :n1, i})
+            res
+          end)
+        end
+
+      # Wait until n1 holds the lease with 3 jobs queued behind it, then queue n2
+      # and wait until n2 is watching the sid in :pg before releasing n1's first job.
+      assert_receive {:gated, "fair-sid", h1}, 5_000
+
+      assert eventually(fn ->
+               :queue.len(:erpc.call(n1, :sys, :get_state, [:"URP.Pool.fair"]).jobs) == 3
+             end)
+
+      n2_task =
+        Task.async(fn ->
+          res = :erpc.call(n2, URP, :filters, [[pool: :fair]])
+          send(test, {:done, :n2, 1})
+          res
+        end)
+
+      assert eventually(fn ->
+               is_map_key(
+                 :erpc.call(n2, :sys, :get_state, [:"URP.Pool.fair"]).waiting_sids,
+                 "fair-sid"
+               )
+             end)
+
+      Enum.reduce(1..4, h1, fn _, prev ->
+        send(prev, :reply)
+        assert_receive {:gated, "fair-sid", next}, 5_000
+        next
+      end)
+      |> send(:reply)
+
+      assert Enum.all?(Task.await_many([n2_task | n1_tasks], 10_000), &(&1 == {:ok, ["a", "b"]}))
+
+      order =
+        for _ <- 1..5 do
+          receive do
+            {:done, who, _} -> who
+          end
+        end
+
+      assert Enum.find_index(order, &(&1 == :n2)) < 4
     end
   end
 

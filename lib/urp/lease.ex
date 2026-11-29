@@ -5,27 +5,25 @@ defmodule URP.Lease do
   # `:global` and `:pg`.
   #
   # Each `soffice` is identified by the UNO OID of its
-  # `StarOffice.ComponentContext`, which is shared by every connection to that
-  # process (even behind a load balancer) and differs across instances and
-  # restarts. Holding a lease registers `{URP.Lease, soffice_id}` under the
-  # connection's pid, so OTP releases it automatically if the connection or its
-  # node goes down. Waiting queues join `:pg` and are woken on release.
+  # `StarOffice.ComponentContext`. Holding a lease registers `{URP.Lease, sid}`
+  # under the connection's pid so OTP releases it if the connection or node
+  # goes down. Queues waiting on a busy `soffice` join its `:pg` group.
 
   @type soffice_id :: String.t() | reference()
 
-  @doc false
   @spec child_spec(term()) :: Supervisor.child_spec()
   def child_spec(_arg), do: %{id: __MODULE__, start: {:pg, :start_link, [__MODULE__]}}
 
-  @doc "Subscribe the calling queue to lease release notices."
-  @spec subscribe() :: :ok
-  def subscribe, do: :pg.join(__MODULE__, :queues, self())
+  @spec watch(soffice_id()) :: :ok
+  def watch(sid), do: :pg.join(__MODULE__, sid, self())
 
-  @doc "Try to lease `soffice_id` for `conn`. Returns `:ok` or `{:busy, holder}`."
+  @spec unwatch(soffice_id()) :: :ok | :not_joined
+  def unwatch(sid), do: :pg.leave(__MODULE__, sid, self())
+
   @spec acquire(soffice_id(), pid()) :: :ok | {:busy, pid() | nil}
-  def acquire(soffice_id, conn) do
-    if Node.list() != [], do: :global.sync()
-    do_acquire({__MODULE__, soffice_id}, conn, 3)
+  def acquire(sid, conn) do
+    ensure_synced()
+    do_acquire({__MODULE__, sid}, conn, 3)
   end
 
   defp do_acquire(_name, _conn, 0), do: {:busy, nil}
@@ -43,24 +41,41 @@ defmodule URP.Lease do
     end
   end
 
-  @doc "Release `soffice_id` if `conn` holds it, waking waiting queues."
-  @spec release(soffice_id(), pid()) :: :ok
-  def release(soffice_id, conn) do
-    name = {__MODULE__, soffice_id}
+  @spec release(soffice_id(), pid()) :: :remote | :local | :none
+  def release(sid, conn) do
+    name = {__MODULE__, sid}
 
     if :global.whereis_name(name) == conn do
       :global.unregister_name(name)
-      local = :pg.get_local_members(__MODULE__, :queues)
-      remote = :pg.get_members(__MODULE__, :queues) -- local
-      for q <- remote ++ local, do: send(q, :lease_released)
-    end
+      all_local = :pg.get_local_members(__MODULE__, sid)
+      remote = :pg.get_members(__MODULE__, sid) -- all_local
+      other_local = all_local -- [self()]
 
-    :ok
+      for q <- remote ++ other_local, do: send(q, {:lease_released, sid})
+
+      cond do
+        remote != [] -> :remote
+        other_local != [] -> :local
+        true -> :none
+      end
+    else
+      :none
+    end
   end
 
   # On a partition heal where two nodes leased the same soffice, keep one
   # deterministically without killing either connection process.
-  @doc false
   @spec keep(term(), pid(), pid()) :: pid()
   def keep(_name, pid1, pid2), do: if(node(pid1) <= node(pid2), do: pid1, else: pid2)
+
+  # Only sync `:global` when cluster membership changes, avoiding a full-mesh
+  # sync on every acquire in steady state.
+  defp ensure_synced do
+    nodes = Enum.sort(Node.list())
+
+    if :persistent_term.get(__MODULE__, []) != nodes do
+      if nodes != [], do: :global.sync()
+      :persistent_term.put(__MODULE__, nodes)
+    end
+  end
 end
