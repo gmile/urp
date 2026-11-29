@@ -47,6 +47,7 @@ Then convert documents from anywhere in the node:
 
 {:ok, "26.2.0.3"} = URP.version()
 {:ok, filters}    = URP.filters()
+{:ok, status}     = URP.status()
 ```
 
 See `URP.convert/2` for all options ([filter names](https://help.libreoffice.org/latest/en-US/text/shared/guide/convertfilters.html),
@@ -77,9 +78,10 @@ children = [
 >
 > For parallelism and fault isolation, run several `soffice` processes and
 > point `host` at a name that resolves to all of them (a headless Kubernetes
-> service or round-robin DNS record): the connections of a pool take the
-> addresses in turn, so `pool_size: N` reaches all `N` processes while
-> connections and document I/O stay local to each node.
+> service or round-robin DNS record). Pass `pool_size: :auto` to maintain one
+> connection per resolved address dynamically as pods scale or rotate, or an
+> integer `pool_size: N` to spread a fixed count across them — connections and
+> document I/O stay local to each node.
 
 ### Testing
 

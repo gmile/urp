@@ -2,17 +2,26 @@
 
 ## [Unreleased]
 
+### Added
+
+- `pool_size: :auto` and `:dns_refresh_interval` (default `5_000` ms) to dynamically reconcile connections against resolved DNS addresses as `soffice` endpoints scale up, scale down, or rotate, while keeping live connections on transient DNS failures.
+- `:max_queue_size` pool option (default `:infinity`) to shed excess queued callers immediately with `{:error, %URP.Error{reason: :overloaded}}`.
+- `URP.status/1` returning a point-in-time snapshot (`%{connections, connected, ready, busy, queued}`) of a pool.
+
 ### Changed
 
 - **Breaking:** Pools are started explicitly in your supervision tree (`{URP, host: "soffice", port: 2002, pool_size: 2}`, or `URP` for defaults), replacing `config :urp, :default` / `config :urp, :pools` and lazy pool startup. Multiple pools take distinct `:name`s and are selected with `:pool`. Pool options are validated on start with `NimbleOptions`.
-- **Breaking:** Every failure returns `{:error, %URP.Error{reason: reason, message: message}}` with a structured `:reason` (`:uno`, `:io`, `:timeout`, `:closed`, `:unavailable`, `:protocol_error`, or a POSIX atom). `URP.SocketError` is removed.
+- **Breaking:** Every failure returns `{:error, %URP.Error{reason: reason, message: message}}` with a structured `:reason` (`:uno`, `:io`, `:timeout`, `:closed`, `:unavailable`, `:overloaded`, `:protocol_error`, or a POSIX atom). `URP.SocketError` is removed.
 - **Breaking:** `:output` defaults to `:binary` and accepts `:binary` or a file path; `:output` callback functions are removed.
 - **Breaking:** `:settings` is now a pool option applied once when a connection bootstraps, rather than a per-`convert/2` option.
-- **Breaking:** Diagnostics are trimmed to `URP.version/1` and `URP.filters/1` (`locale`, `services`, `types`, and all `!` diagnostic variants are removed).
+- **Breaking:** Diagnostics are trimmed to `URP.version/1`, `URP.filters/1`, and `URP.status/1` (`locale`, `services`, `types`, and all `!` diagnostic variants are removed).
+- `URP.Protocol` is now pure sans-IO (socket I/O lives in `URP.Connection`), and end-of-job UNO `release` frames are batched into a single URP block.
 - `URP.Connection` uses `GenServer` with `active: :once` while idle (detecting `soffice` restarts proactively), sets `nodelay: true`, and supports IPv6 alongside IPv4.
 - `URP.Test.Ownership` starts lazily on first `URP.Test.stub/1` or `URP.Test.allow/2`, avoiding a global process call on production conversions.
 
 ### Fixed
+
+- Rework DNS resolution into unified endpoint reconciliation in `URP.Pool`, fixing sorted-index collisions when a `soffice` pod IP is replaced and gracefully draining retired connections in flight.
 
 - Automatically release all non-bootstrapped UNO object references (tracked by refcount, including `:any` object returns) when a job finishes, fixing UNO reference leaks in diagnostics and `:settings`.
 - Sync `:global` only on node joins instead of on every lease acquisition, scope `:pg` wakeup groups per `soffice` process, yield on release when remote nodes or other pools are waiting, fail callers immediately with `:closed` if a connection crashes mid-job, and prune dead callers and expired jobs across the full queue.
