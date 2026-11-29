@@ -16,6 +16,11 @@ defmodule URP.UNO do
   @named_value {:struct, "com.sun.star.beans.NamedValue", [:string, :any]}
   @properties {:sequence, @property}
 
+  @min_long -2_147_483_648
+  @max_long 2_147_483_647
+  @min_hyper -9_223_372_036_854_775_808
+  @max_hyper 9_223_372_036_854_775_807
+
   @methods %{
     # XComponentContext
     get_value_by_name: {"com.sun.star.uno.XComponentContext", 3, [:string], :any},
@@ -78,7 +83,8 @@ defmodule URP.UNO do
   @doc "A value tagged with the UNO type it travels as."
   @spec any(value()) :: {URP.Protocol.type(), term()}
   def any(value) when is_boolean(value), do: {:boolean, value}
-  def any(value) when is_integer(value), do: {:long, value}
+  def any(value) when is_integer(value) and value in @min_long..@max_long, do: {:long, value}
+  def any(value) when is_integer(value) and value in @min_hyper..@max_hyper, do: {:hyper, value}
   def any(value) when is_binary(value), do: {:string, value}
   def any(value) when is_list(value), do: {@properties, properties(value)}
 

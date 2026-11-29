@@ -17,14 +17,13 @@ defmodule URP.Bridge do
   Convert `input` into `output`: `:binary` to get the bytes back, or a file
   path.
 
-  `input` is a file path or `{:binary, bytes}`. Options are `:filter`,
-  `:filter_data` and `:settings`, as `URP.convert/2` describes them.
+  `input` is a file path or `{:binary, bytes}`. Options are `:filter` and
+  `:filter_data`, as `URP.convert/2` describes them.
   """
   @spec convert(Connection.t(), Path.t() | {:binary, binary()}, URP.output(), keyword()) ::
           binary() | Path.t()
   def convert(conn, input, output, opts) do
     properties = [FilterName: Keyword.fetch!(opts, :filter)] ++ filter_data(opts[:filter_data])
-    apply_settings(conn, Keyword.get(opts, :settings, []))
 
     load(conn, input, fn document ->
       Connection.checkpoint(conn)
@@ -165,8 +164,8 @@ defmodule URP.Bridge do
   """
   @spec apply_settings(Connection.t(), [URP.setting()]) :: :ok
   def apply_settings(conn, settings) do
-    for {path, group} <- Enum.group_by(settings, &elem(&1, 0)) do
-      access = configuration(conn, "ConfigurationUpdateAccess", "/" <> path)
+    for {path, group} <- Enum.group_by(settings, &("/" <> String.trim_leading(elem(&1, 0), "/"))) do
+      access = configuration(conn, "ConfigurationUpdateAccess", path)
 
       for {_path, name, value} <- group do
         UNO.call(conn, access, :replace_by_name, [name, UNO.any(value)])
