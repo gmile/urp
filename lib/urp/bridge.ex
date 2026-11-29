@@ -1,25 +1,48 @@
 defmodule URP.Bridge do
   @moduledoc false
 
-  # The jobs a connection runs: converting a document, and reporting on
-  # `soffice`.
-  #
-  # Each function takes a connection, returns its result and raises `URP.Error`
-  # if it cannot go on. Anything it opens in `soffice` it closes in an `after`
-  # block, so it is released however the job ends.
+  # The jobs a connection runs: converting a document, applying soffice
+  # configuration, and querying version/filters. Each function raises
+  # `URP.Error` if it cannot go on.
 
   alias URP.Connection
-  alias URP.UNO
 
   @config_provider "/singletons/com.sun.star.configuration.theDefaultProvider"
 
-  @doc """
-  Convert `input` into `output`: `:binary` to get the bytes back, or a file
-  path.
+  @object {:interface, "com.sun.star.uno.XInterface"}
+  @context {:interface, "com.sun.star.uno.XComponentContext"}
+  @property {:struct, "com.sun.star.beans.PropertyValue", [:string, :long, :any, :long]}
+  @named_value {:struct, "com.sun.star.beans.NamedValue", [:string, :any]}
+  @properties {:sequence, @property}
 
-  `input` is a file path or `{:binary, bytes}`. Options are `:filter` and
-  `:filter_data`, as `URP.convert/2` describes them.
-  """
+  @min_long -2_147_483_648
+  @max_long 2_147_483_647
+  @min_hyper -9_223_372_036_854_775_808
+  @max_hyper 9_223_372_036_854_775_807
+
+  # UNO method table: `{interface, vtable_position, arg_types, return_type}`.
+  @methods %{
+    get_value_by_name: {"com.sun.star.uno.XComponentContext", 3, [:string], :any},
+    create_instance_with_context:
+      {"com.sun.star.lang.XMultiComponentFactory", 3, [:string, @context], @object},
+    create_instance_with_arguments_and_context:
+      {"com.sun.star.lang.XMultiComponentFactory", 4, [:string, {:sequence, :any}, @context],
+       @object},
+    create_instance_with_arguments:
+      {"com.sun.star.lang.XMultiServiceFactory", 4, [:string, {:sequence, :any}], @object},
+    load_component_from_url:
+      {"com.sun.star.frame.XComponentLoader", 3, [:string, :string, :long, @properties],
+       {:interface, "com.sun.star.lang.XComponent"}},
+    store_to_url: {"com.sun.star.frame.XStorable", 8, [:string, @properties], :void},
+    dispose: {"com.sun.star.lang.XComponent", 3, [], :void},
+    get_by_name: {"com.sun.star.container.XNameAccess", 5, [:string], :any},
+    get_element_names: {"com.sun.star.container.XNameAccess", 6, [], {:sequence, :string}},
+    replace_by_name: {"com.sun.star.container.XNameReplace", 8, [:string, :any], :void},
+    commit_changes: {"com.sun.star.util.XChangesBatch", 3, [], :void},
+    read_bytes: {"com.sun.star.io.XInputStream", 3, [:long], [:long, :bytes]},
+    available: {"com.sun.star.io.XInputStream", 6, [], :long}
+  }
+
   @spec convert(Connection.t(), Path.t() | {:binary, binary()}, URP.output(), keyword()) ::
           binary() | Path.t()
   def convert(conn, input, output, opts) do
@@ -34,12 +57,9 @@ defmodule URP.Bridge do
   defp filter_data(empty) when empty in [nil, []], do: []
   defp filter_data(filter_data), do: [FilterData: filter_data]
 
-  # soffice makes itself a stream over the document's bytes and loads from
-  # that, so the document never touches its disk. The stream is held until the
-  # document is gone, and then released so that soffice lets go of the bytes.
   defp load(conn, input, fun) do
     stream =
-      UNO.call(conn, conn.service_manager, :create_instance_with_arguments_and_context, [
+      uno(conn, conn.service_manager, :create_instance_with_arguments_and_context, [
         "com.sun.star.io.SequenceInputStream",
         [{:bytes, read(input)}],
         conn.context
@@ -47,15 +67,10 @@ defmodule URP.Bridge do
 
     try do
       Connection.checkpoint(conn)
-      properties = UNO.properties(Hidden: true, InputStream: {:object, stream})
+      props = properties(Hidden: true, InputStream: {:object, stream})
 
       document =
-        UNO.call(conn, conn.desktop, :load_component_from_url, [
-          "private:stream",
-          "_blank",
-          0,
-          properties
-        ]) ||
+        uno(conn, conn.desktop, :load_component_from_url, ["private:stream", "_blank", 0, props]) ||
           raise URP.Error, reason: :uno, message: "soffice could not load the document"
 
       try do
@@ -68,10 +83,8 @@ defmodule URP.Bridge do
     end
   end
 
-  # A document soffice no longer has cannot be disposed of, which is no
-  # failure of the job. Either way it is no longer ours to hold.
   defp dispose(conn, document) do
-    UNO.call(conn, document, :dispose)
+    uno(conn, document, :dispose)
   rescue
     e in URP.Error -> if e.reason == :uno, do: :ok, else: reraise(e, __STACKTRACE__)
   after
@@ -87,15 +100,12 @@ defmodule URP.Bridge do
     end
   end
 
-  # soffice exports into a pipe it makes in its own memory, and the result is
-  # read out of that a chunk at a time, so no message holds more of it than
-  # that. Releasing the pipe lets go of whatever was not read.
-  defp store(conn, document, properties, output) do
-    pipe = UNO.create_instance(conn, "com.sun.star.io.Pipe")
+  defp store(conn, document, props, output) do
+    pipe = create_instance(conn, "com.sun.star.io.Pipe")
 
     try do
-      properties = UNO.properties(properties ++ [OutputStream: {:object, pipe}])
-      UNO.call(conn, document, :store_to_url, ["private:stream", properties])
+      props = properties(props ++ [OutputStream: {:object, pipe}])
+      uno(conn, document, :store_to_url, ["private:stream", props])
       Connection.checkpoint(conn)
       collect(conn, pipe, output)
     after
@@ -137,71 +147,76 @@ defmodule URP.Bridge do
 
   # Not every filter closes the pipe when done, so only ask for what is known available.
   defp read_chunks(pipe, conn) do
-    Stream.unfold(UNO.call(conn, pipe, :available), fn
+    Stream.unfold(uno(conn, pipe, :available), fn
       left when left <= 0 ->
         nil
 
       left ->
         Connection.checkpoint(conn)
 
-        case UNO.call(conn, pipe, :read_bytes, [min(left, conn.chunk_size)]) do
+        case uno(conn, pipe, :read_bytes, [min(left, conn.chunk_size)]) do
           [read, chunk] when read > 0 -> {chunk, left - read}
           _ -> raise URP.Error, reason: :uno, message: "soffice ended output early"
         end
     end)
   end
 
-  ## Settings
+  ## Settings & diagnostics
 
-  @doc """
-  Apply soffice configuration settings via
-  [ConfigurationUpdateAccess](https://api.libreoffice.org/docs/idl/ref/servicecom_1_1sun_1_1star_1_1configuration_1_1ConfigurationUpdateAccess.html).
-
-  Each setting is a `{path, property, value}` triplet where `path` is the
-  registry node (e.g. `"org.openoffice.Office.Common/Cache/GraphicManager"`),
-  `property` is the property name, and `value` is a boolean, integer, or string.
-  Settings sharing a `path` are committed together.
-  """
   @spec apply_settings(Connection.t(), [URP.setting()]) :: :ok
   def apply_settings(conn, settings) do
     for {path, group} <- Enum.group_by(settings, &("/" <> String.trim_leading(elem(&1, 0), "/"))) do
       access = configuration(conn, "ConfigurationUpdateAccess", path)
 
-      for {_path, name, value} <- group do
-        UNO.call(conn, access, :replace_by_name, [name, UNO.any(value)])
-      end
+      for {_path, name, value} <- group,
+          do: uno(conn, access, :replace_by_name, [name, any(value)])
 
-      UNO.call(conn, access, :commit_changes)
+      uno(conn, access, :commit_changes)
     end
 
     :ok
   end
 
-  ## Diagnostics
-
-  @doc "The soffice version string, such as `\"26.2.0.3\"`."
   @spec version(Connection.t()) :: String.t()
   def version(conn) do
     access = configuration(conn, "ConfigurationAccess", "/org.openoffice.Setup/Product")
-    UNO.call(conn, access, :get_by_name, ["ooSetupVersionAboutBox"])
+    uno(conn, access, :get_by_name, ["ooSetupVersionAboutBox"])
   end
 
-  @doc "Every filter name registered in soffice."
   @spec filters(Connection.t()) :: [String.t()]
-  def filters(conn) do
-    UNO.call(
-      conn,
-      UNO.create_instance(conn, "com.sun.star.document.FilterFactory"),
-      :get_element_names
-    )
-  end
+  def filters(conn),
+    do:
+      uno(conn, create_instance(conn, "com.sun.star.document.FilterFactory"), :get_element_names)
 
   defp configuration(conn, service, nodepath) do
-    provider = UNO.call(conn, conn.context, :get_value_by_name, [@config_provider])
+    provider = uno(conn, conn.context, :get_value_by_name, [@config_provider])
 
-    UNO.call(conn, provider, :create_instance_with_arguments, [
+    uno(conn, provider, :create_instance_with_arguments, [
       "com.sun.star.configuration." <> service,
-      UNO.named_values(nodepath: nodepath)
+      named_values(nodepath: nodepath)
     ])
   end
+
+  ## UNO marshalling
+
+  defp uno(conn, object, method, args \\ []) do
+    {interface, position, types, returns} = Map.fetch!(@methods, method)
+    true = length(types) == length(args)
+    Connection.call(conn, object, interface, position, Enum.zip(types, args), returns)
+  end
+
+  defp create_instance(conn, service),
+    do: uno(conn, conn.service_manager, :create_instance_with_context, [service, conn.context])
+
+  defp properties(props), do: for({name, value} <- props, do: [to_string(name), 0, any(value), 0])
+
+  defp named_values(values),
+    do: for({name, value} <- values, do: {@named_value, [to_string(name), any(value)]})
+
+  defp any(value) when is_boolean(value), do: {:boolean, value}
+  defp any(value) when is_integer(value) and value in @min_long..@max_long, do: {:long, value}
+  defp any(value) when is_integer(value) and value in @min_hyper..@max_hyper, do: {:hyper, value}
+  defp any(value) when is_binary(value), do: {:string, value}
+  defp any(value) when is_list(value), do: {@properties, properties(value)}
+  defp any({:object, oid}), do: {@object, oid}
 end
