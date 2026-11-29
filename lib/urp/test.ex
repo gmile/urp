@@ -33,7 +33,7 @@ defmodule URP.Test do
   @spec stub((term(), keyword() -> term())) :: :ok
   def stub(fun) when is_function(fun, 2) do
     {:ok, _} =
-      NimbleOwnership.get_and_update(@ownership, self(), @stub_key, fn _ ->
+      NimbleOwnership.get_and_update(ensure_ownership!(), self(), @stub_key, fn _ ->
         {:ok, fun}
       end)
 
@@ -43,7 +43,7 @@ defmodule URP.Test do
   @doc "Let `allowed_pid` use the stub set by `owner_pid`."
   @spec allow(pid(), pid() | (-> pid() | [pid()])) :: :ok
   def allow(owner_pid \\ self(), allowed_pid) do
-    :ok = NimbleOwnership.allow(@ownership, owner_pid, allowed_pid, @stub_key)
+    :ok = NimbleOwnership.allow(ensure_ownership!(), owner_pid, allowed_pid, @stub_key)
   end
 
   @doc false
@@ -57,5 +57,16 @@ defmodule URP.Test do
     else
       _ -> :error
     end
+  end
+
+  defp ensure_ownership! do
+    if is_nil(GenServer.whereis(@ownership)) do
+      case Supervisor.start_child(URP.Supervisor, {NimbleOwnership, name: @ownership}) do
+        {:ok, _pid} -> :ok
+        {:error, {:already_started, _pid}} -> :ok
+      end
+    end
+
+    @ownership
   end
 end

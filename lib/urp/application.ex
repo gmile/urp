@@ -7,8 +7,7 @@ defmodule URP.Application do
   def start(_type, _args) do
     children = [
       URP.Lease,
-      {DynamicSupervisor, strategy: :one_for_one, name: URP.PoolSupervisor},
-      {NimbleOwnership, name: URP.Test.Ownership}
+      {DynamicSupervisor, strategy: :one_for_one, name: URP.PoolSupervisor}
     ]
 
     Supervisor.start_link(children, strategy: :one_for_one, name: URP.Supervisor)
