@@ -10,8 +10,8 @@ defmodule URP.Connection do
 
   use GenServer, shutdown: 30_000
 
+  alias URP.Pool
   alias URP.Protocol, as: P
-  alias URP.Queue
 
   require Logger
 
@@ -39,19 +39,6 @@ defmodule URP.Connection do
 
   @interface "com.sun.star.uno.XInterface"
 
-  @defaults [
-    host: "localhost",
-    port: 2002,
-    index: 0,
-    connect_timeout: 5_000,
-    send_timeout: 120_000,
-    drain_timeout: 300_000,
-    chunk_size: 1024 * 1024,
-    backoff_initial: 500,
-    backoff_max: 5_000,
-    settings: []
-  ]
-
   # Per-job mutable state that must survive a raise partway through: reader
   # caches, known interfaces / UNO refcounts, and socket failure / dirty flags.
   defp state, do: Process.get(__MODULE__)
@@ -73,7 +60,7 @@ defmodule URP.Connection do
   def failed?, do: state().failure != nil
 
   @spec checkpoint(t()) :: :ok
-  def checkpoint(conn), do: if(Queue.expired?(conn.deadline), do: throw(:abandoned), else: :ok)
+  def checkpoint(conn), do: if(Pool.expired?(conn.deadline), do: throw(:abandoned), else: :ok)
 
   ## Callbacks
 
@@ -81,7 +68,7 @@ defmodule URP.Connection do
   def init(opts) do
     Process.flag(:trap_exit, true)
     send(self(), {:connect, 1})
-    {:ok, @defaults |> Keyword.merge(opts) |> Map.new() |> Map.merge(%{address: nil, conn: nil})}
+    {:ok, opts |> Map.new() |> Map.merge(%{address: nil, conn: nil})}
   end
 
   @impl GenServer
@@ -116,7 +103,7 @@ defmodule URP.Connection do
   def handle_info(:ready, %{conn: %__MODULE__{} = conn} = data) do
     case :inet.setopts(conn.sock, active: :once) do
       :ok ->
-        Queue.ready(data.queue, conn.context)
+        Pool.ready(data.pool, conn.context)
         {:noreply, data}
 
       {:error, _} ->
@@ -133,12 +120,12 @@ defmodule URP.Connection do
 
   def handle_info({:job, from, job}, %{conn: %__MODULE__{} = conn} = data) do
     cond do
-      Queue.expired?(job.deadline) ->
+      Pool.expired?(job.deadline) ->
         send(self(), :ready)
         {:noreply, data}
 
       take_passive(conn.sock) != :ok ->
-        Queue.requeue(data.queue, from, job)
+        Pool.requeue(data.pool, from, job)
         {:noreply, reconnect(data)}
 
       true ->
@@ -153,7 +140,7 @@ defmodule URP.Connection do
         {fate, result} = attempt(run_conn, fn -> job.fun.(run_conn) end)
 
         GenServer.reply(from, {result, started})
-        if Queue.expired?(job.deadline), do: report_drain(data, job.deadline, fate, result)
+        if Pool.expired?(job.deadline), do: report_drain(data, job.deadline, fate, result)
 
         if fate == :keep do
           send(self(), :ready)
@@ -165,14 +152,14 @@ defmodule URP.Connection do
   end
 
   def handle_info({:job, from, job}, data) do
-    Queue.requeue(data.queue, from, job)
+    Pool.requeue(data.pool, from, job)
     {:noreply, data}
   end
 
   def handle_info(_message, data), do: {:noreply, data}
 
   defp drop(data) do
-    Queue.release(data.queue)
+    Pool.release(data.pool)
     reconnect(data)
   end
 

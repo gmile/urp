@@ -1,0 +1,176 @@
+defmodule URP.PoolTest do
+  use ExUnit.Case, async: true
+
+  alias URP.Pool
+
+  setup do
+    name = :"pool_queue_test_#{System.unique_integer([:positive])}"
+    start_supervised!(%{id: name, start: {GenServer, :start_link, [Pool, nil, [name: name]]}})
+    %{pool: name}
+  end
+
+  defp job(deadline \\ :infinity), do: %{fun: &Function.identity/1, deadline: deadline, opts: []}
+
+  defp enqueue(pool, job, caller \\ self()) do
+    ref = make_ref()
+    send(pool, {:"$gen_call", {caller, ref}, {:run, job}})
+    ref
+  end
+
+  test "validates pool options on start" do
+    assert_raise NimbleOptions.ValidationError, fn ->
+      Pool.start_link(name: :bad, pool_size: 0)
+    end
+
+    assert_raise NimbleOptions.ValidationError, fn ->
+      Pool.start_link(name: :bad, unknown: true)
+    end
+
+    assert_raise NimbleOptions.ValidationError, fn ->
+      Pool.start_link(name: :bad, port: "2002")
+    end
+  end
+
+  test "a job goes to a connection that is ready, which answers its caller", %{pool: pool} do
+    Pool.ready(pool)
+    ref = enqueue(pool, job())
+
+    assert_receive {:job, from, %{deadline: :infinity}}
+    GenServer.reply(from, :done)
+    assert_receive {^ref, :done}
+  end
+
+  test "a job waits until a connection is ready", %{pool: pool} do
+    enqueue(pool, job())
+    :sys.get_state(pool)
+    refute_receive {:job, _from, _job}, 0
+
+    Pool.ready(pool)
+    assert_receive {:job, _from, _job}
+  end
+
+  test "jobs are handed out in the order they came", %{pool: pool} do
+    for n <- 1..3, do: enqueue(pool, Map.put(job(), :n, n))
+
+    for n <- 1..3 do
+      Pool.ready(pool)
+      assert_receive {:job, _from, %{n: ^n}}
+    end
+  end
+
+  test "a connection gets one job each time it says it is ready", %{pool: pool} do
+    Pool.ready(pool)
+    enqueue(pool, job())
+    enqueue(pool, job())
+    :sys.get_state(pool)
+
+    assert_receive {:job, _from, _job}
+    refute_receive {:job, _from, _job}, 0
+  end
+
+  test "a job whose caller has stopped waiting is never handed out", %{pool: pool} do
+    enqueue(pool, Map.put(job(Pool.deadline(-1)), :n, :expired))
+    enqueue(pool, Map.put(job(), :n, :live))
+
+    Pool.ready(pool)
+    assert_receive {:job, _from, %{n: :live}}
+  end
+
+  test "a connection that has gone is not handed a job", %{pool: pool} do
+    test = self()
+
+    {gone, ref} =
+      spawn_monitor(fn ->
+        Pool.ready(pool)
+        :sys.get_state(pool)
+        send(test, :registered)
+      end)
+
+    assert_receive :registered
+    assert_receive {:DOWN, ^ref, :process, ^gone, :normal}
+    :sys.get_state(pool)
+
+    Pool.ready(pool)
+    enqueue(pool, job())
+    assert_receive {:job, _from, _job}
+  end
+
+  test "two connections to the same soffice do not run concurrently", %{pool: pool} do
+    test = self()
+    shared = "soffice-#{System.unique_integer([:positive])}"
+
+    conn = fn tag ->
+      spawn_link(fn ->
+        Pool.ready(pool, shared)
+
+        receive do
+          {:job, from, job} ->
+            send(test, {:started, tag, job.n})
+            receive do: (:go -> :ok)
+            GenServer.reply(from, tag)
+            Pool.ready(pool, shared)
+        end
+      end)
+    end
+
+    a = conn.(:a)
+    b = conn.(:b)
+    :sys.get_state(pool)
+
+    r1 = enqueue(pool, Map.put(job(), :n, 1))
+    r2 = enqueue(pool, Map.put(job(), :n, 2))
+    :sys.get_state(pool)
+
+    assert_receive {:started, :a, 1}
+    refute_receive {:started, :b, _}, 0
+
+    send(a, :go)
+    assert_receive {:started, :b, 2}
+    send(b, :go)
+    assert_receive {^r1, :a}
+    assert_receive {^r2, :b}
+  end
+
+  test "replies with :closed immediately when a connection crashes mid-job", %{pool: pool} do
+    test = self()
+
+    conn =
+      spawn(fn ->
+        Pool.ready(pool)
+
+        receive do
+          {:job, _from, _job} ->
+            send(test, :got_job)
+            receive do: (:never -> :ok)
+        end
+      end)
+
+    ref = enqueue(pool, job())
+    assert_receive :got_job
+
+    Process.exit(conn, :kill)
+    assert_receive {^ref, {{:error, %URP.Error{reason: :closed}}, _started}}, 500
+  end
+
+  test "skips jobs whose caller died while queued", %{pool: pool} do
+    {dead, mon} = spawn_monitor(fn -> receive do: (:never -> :ok) end)
+    enqueue(pool, Map.put(job(), :n, :dead), dead)
+    :sys.get_state(pool)
+
+    Process.exit(dead, :kill)
+    assert_receive {:DOWN, ^mon, :process, ^dead, :killed}
+
+    enqueue(pool, Map.put(job(), :n, :live))
+    Pool.ready(pool)
+    assert_receive {:job, _from, %{n: :live}}
+  end
+
+  test "prunes expired jobs queued behind a live head job", %{pool: pool} do
+    enqueue(pool, Map.put(job(), :n, :live))
+    enqueue(pool, Map.put(job(Pool.deadline(-1)), :n, :expired_tail))
+    enqueue(pool, Map.put(job(), :n, :live_tail))
+
+    %{jobs: jobs} = :sys.get_state(pool)
+    assert Enum.map(:queue.to_list(jobs), fn {_from, j} -> j.n end) == [:live, :live_tail]
+  end
+end
