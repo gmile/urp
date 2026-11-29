@@ -40,18 +40,18 @@ defmodule URP.ConnectionTest do
         P.header(4, "com.sun.star.bridge.XProtocolProperties", "UrpProtocolProperties", "tid")
 
       P.send_frame(sock, [header, <<1::32>>])
-      P.recv_frame(sock, 1_000)
+      recv_frame(sock, 1_000)
       P.send_frame(sock, <<0x80, 0::32>>)
-      P.recv_frame(sock, 1_000)
+      recv_frame(sock, 1_000)
       P.send_frame(sock, <<5>>)
-      P.recv_frame(sock, 1_000)
+      recv_frame(sock, 1_000)
     end
 
     # Our requests carry the function in their second byte. queryInterface (0)
     # is answered with an object in an any, the calls that make objects (3, 4)
     # with an object, and the ask for services (5) as the script says.
     defp serve(sock, script, oid, notify) do
-      case P.recv_frame(sock, 5_000) do
+      case recv_frame(sock, 5_000) do
         <<_flags, 0, _::binary>> ->
           reply(sock, P.encode(:any, {{:interface, @interface}, oid}))
 
@@ -76,6 +76,7 @@ defmodule URP.ConnectionTest do
     end
 
     defp reply(sock, body), do: P.send_frame(sock, [<<0x80>>, body])
+    defp recv_frame(sock, timeout), do: elem(P.recv_block(sock, timeout), 1)
 
     def peak_concurrency(count) do
       for _ <- 1..(count * 2), reduce: {%{}, %{}, 0, 0} do
