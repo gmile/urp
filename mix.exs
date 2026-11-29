@@ -1,7 +1,7 @@
 defmodule URP.MixProject do
   use Mix.Project
 
-  @version File.read!("VERSION") |> String.trim()
+  @version if(File.exists?("VERSION"), do: File.read!("VERSION") |> String.trim(), else: "0.0.0")
 
   def project do
     [
@@ -16,7 +16,6 @@ defmodule URP.MixProject do
       deps: deps(),
       docs: docs(),
       dialyzer: [
-        plt_add_apps: [:crypto, :mix],
         plt_local_path: "_build/plts",
         plt_core_path: "_build/plts"
       ]
