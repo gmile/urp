@@ -70,7 +70,7 @@ defmodule URP do
   @type error :: URP.Error.t()
 
   @type setting :: {String.t(), String.t(), boolean() | integer() | String.t()}
-  @type output :: Path.t() | :binary | (binary() -> any())
+  @type output :: :binary | Path.t()
 
   @query_options NimbleOptions.new!(
                    pool: [type: :atom],
@@ -156,16 +156,14 @@ defmodule URP do
                        """
                      ],
                      output: [
-                       type: {:or, [{:in, [:binary]}, :string, {:fun, 1}]},
+                       type: {:or, [{:in, [:binary]}, :string]},
                        type_doc: "`t:output/0`",
-                       required: true,
+                       default: :binary,
                        doc: """
                        Where the converted document goes.
 
+                         * `:binary` (default) — returns `{:ok, bytes}`
                          * a path — written there; returns `{:ok, path}`
-                         * `:binary` — returns `{:ok, bytes}`
-                         * a function — called with each chunk, in the connection's process \
-                           rather than the caller's; returns `:ok`
                        """
                      ],
                      pool: [
@@ -198,13 +196,12 @@ defmodule URP do
         URP.convert("/tmp/report.docx", filter: "writer_pdf_Export", output: "/tmp/out.pdf")
 
       {:ok, pdf_bytes} =
-        URP.convert({:binary, docx_bytes}, filter: "writer_pdf_Export", output: :binary)
+        URP.convert({:binary, docx_bytes}, filter: "writer_pdf_Export")
 
   With soffice settings (e.g. raise graphic memory cache for image-heavy docs):
 
       {:ok, pdf} = URP.convert("charts.pptx",
         filter: "impress_pdf_Export",
-        output: :binary,
         settings: [
           {"org.openoffice.Office.Common/Cache/GraphicManager", "GraphicMemoryLimit", 500_000_000}
         ]
@@ -216,38 +213,34 @@ defmodule URP do
       ** (NimbleOptions.ValidationError) required :filter option not found, received options: [:output]
   """
   @spec convert(Path.t() | {:binary, binary()}, keyword()) ::
-          {:ok, Path.t()} | {:ok, binary()} | :ok | {:error, error()}
+          {:ok, Path.t() | binary()} | {:error, error()}
   def convert(input, opts)
-      when is_binary(input) or (is_tuple(input) and elem(input, 0) == :binary) do
+      when is_binary(input) or
+             (is_tuple(input) and tuple_size(input) == 2 and elem(input, 0) == :binary and
+                is_binary(elem(input, 1))) do
     validated = NimbleOptions.validate!(opts, @convert_options)
 
     with :error <- URP.Test.__fetch_stub__() do
       {output, validated} = Keyword.pop!(validated, :output)
       {pool, validated} = Keyword.pop(validated, :pool)
       {pool_opts, job_opts} = Keyword.split(validated, [:timeout])
-      sink = if is_binary(output), do: {:path, output}, else: output
 
-      case URP.Pool.run(
-             ensure_pool!(pool),
-             :convert,
-             pool_opts,
-             &URP.Bridge.convert(&1, input, sink, job_opts)
-           ) do
-        {:ok, :ok} when is_binary(output) -> {:ok, output}
-        {:ok, :ok} -> :ok
-        result -> result
-      end
+      URP.Pool.run(
+        ensure_pool!(pool),
+        :convert,
+        pool_opts,
+        &URP.Bridge.convert(&1, input, output, job_opts)
+      )
     else
       {:ok, stub} -> stub.(input, opts)
     end
   end
 
   @doc "Like `convert/2` but raises on error."
-  @spec convert!(Path.t() | {:binary, binary()}, keyword()) :: Path.t() | binary() | :ok
+  @spec convert!(Path.t() | {:binary, binary()}, keyword()) :: Path.t() | binary()
   def convert!(input, opts), do: input |> convert(opts) |> unwrap!()
 
   defp unwrap!({:ok, value}), do: value
-  defp unwrap!(:ok), do: :ok
   defp unwrap!({:error, %URP.Error{} = error}), do: raise(error)
 
   # Pools start on first use: the one configured under `config :urp, :default`

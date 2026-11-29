@@ -10,8 +10,8 @@ defmodule URP.Test do
 
   The stub is called with the input and options `convert/2` was given, after
   the options have been checked, and what it returns is what `convert/2`
-  returns: `{:ok, path}`, `{:ok, bytes}` or `:ok` to match the `:output` asked
-  for, or `{:error, %URP.Error{}}`.
+  returns: `{:ok, path}` or `{:ok, bytes}` to match the `:output` asked for,
+  or `{:error, %URP.Error{}}`.
 
   A stub belongs to the process that set it, so async tests are safe. Tasks
   started by that process use it too; a process started some other way has to
@@ -27,7 +27,7 @@ defmodule URP.Test do
 
       iex> URP.Test.stub(fn {:binary, bytes}, _opts -> {:ok, String.upcase(bytes)} end)
       :ok
-      iex> URP.convert({:binary, "hello"}, filter: "writer_pdf_Export", output: :binary)
+      iex> URP.convert({:binary, "hello"}, filter: "writer_pdf_Export")
       {:ok, "HELLO"}
   """
   @spec stub((term(), keyword() -> term())) :: :ok

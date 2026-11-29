@@ -9,15 +9,7 @@ defmodule URPTest do
   @pdf "writer_pdf_Export"
 
   # "Text" gives output that can be compared; a PDF differs from run to run.
-  defp text(input, opts \\ []) do
-    URP.convert(input, Keyword.merge([filter: "Text", output: :binary], opts))
-  end
-
-  defp tmp_path(ext) do
-    path = Path.join(System.tmp_dir!(), "urp_test_#{System.unique_integer([:positive])}.#{ext}")
-    on_exit(fn -> File.rm(path) end)
-    path
-  end
+  defp text(input, opts \\ []), do: URP.convert(input, Keyword.merge([filter: "Text"], opts))
 
   # The page count from the PDF Pages dictionary (/Type /Pages ... /Count N).
   defp pdf_page_count(pdf) do
@@ -31,52 +23,44 @@ defmodule URPTest do
       assert text =~ "In memory"
     end
 
-    test "takes a file and writes a file" do
-      input = tmp_path("docx")
-      output = tmp_path("txt")
+    @tag :tmp_dir
+    test "takes a file and writes a file", %{tmp_dir: dir} do
+      input = Path.join(dir, "in.docx")
+      output = Path.join(dir, "out.txt")
       File.write!(input, build_test_docx("On disk"))
 
       assert {:ok, ^output} = URP.convert(input, filter: "Text", output: output)
       assert File.read!(output) =~ "On disk"
     end
 
-    test "reads the result back a chunk at a time" do
+    @tag :tmp_dir
+    test "reads the result back a chunk at a time", %{tmp_dir: dir} do
       port = Application.get_env(:urp, :default, [])[:port] || 2002
       Application.put_env(:urp, :pools, small_chunks: [port: port, chunk_size: 1024])
       on_exit(fn -> Application.delete_env(:urp, :pools) end)
 
-      test = self()
       docx = File.read!("test/fixtures/sample3.docx")
+      output = Path.join(dir, "out.txt")
       {:ok, whole} = text({:binary, docx})
 
-      assert :ok = text({:binary, docx}, pool: :small_chunks, output: &send(test, {:chunk, &1}))
-
-      chunks =
-        for _ <- 1..ceil(byte_size(whole) / 1024) do
-          assert_received {:chunk, chunk}
-          chunk
-        end
-
-      refute_received {:chunk, _}
-      assert Enum.all?(chunks, &(byte_size(&1) <= 1024))
-      assert IO.iodata_to_binary(chunks) == whole
+      assert {:ok, ^whole} = text({:binary, docx}, pool: :small_chunks)
+      assert {:ok, ^output} = text({:binary, docx}, pool: :small_chunks, output: output)
+      assert File.read!(output) == whole
     end
 
     test "converts real documents in full" do
       docx = File.read!("test/fixtures/sample3.docx")
       xlsx = File.read!("test/fixtures/sample1.xlsx")
 
-      assert {:ok, pdf} = URP.convert({:binary, docx}, filter: @pdf, output: :binary)
+      assert {:ok, pdf} = URP.convert({:binary, docx}, filter: @pdf)
       assert pdf_page_count(pdf) >= 2
 
-      assert {:ok, pdf} = URP.convert({:binary, xlsx}, filter: "calc_pdf_Export", output: :binary)
+      assert {:ok, pdf} = URP.convert({:binary, xlsx}, filter: "calc_pdf_Export")
       assert pdf_page_count(pdf) >= 9
     end
 
     test "exports through any filter soffice has" do
-      assert {:ok, markdown} =
-               URP.convert({:binary, build_test_docx()}, filter: "Markdown", output: :binary)
-
+      assert {:ok, markdown} = URP.convert({:binary, build_test_docx()}, filter: "Markdown")
       assert markdown =~ "Hello from URP smoke test"
     end
 
@@ -99,17 +83,18 @@ defmodule URPTest do
   end
 
   describe "a job that fails" do
-    test "for want of its input says so, and the next one runs" do
+    @tag :tmp_dir
+    test "for want of its input says so, and the next one runs", %{tmp_dir: dir} do
       assert {:error, %URP.Error{reason: :io, message: message}} =
-               text("/tmp/urp_missing_#{System.unique_integer([:positive])}.docx")
+               text(Path.join(dir, "missing.docx"))
 
       assert message =~ "no such file"
-
       assert {:ok, _text} = text({:binary, build_test_docx()})
     end
 
-    test "in soffice leaves no output file behind" do
-      path = tmp_path("pdf")
+    @tag :tmp_dir
+    test "in soffice leaves no output file behind", %{tmp_dir: dir} do
+      path = Path.join(dir, "out.pdf")
 
       assert {:error, %URP.Error{reason: :uno, message: message}} =
                URP.convert({:binary, build_test_docx()}, filter: "no-such-filter", output: path)
@@ -118,20 +103,26 @@ defmodule URPTest do
       refute File.exists?(path)
     end
 
-    test "in its output function says so, and the next one runs" do
+    @tag :tmp_dir
+    test "when the output path cannot be opened says so, and the next one runs", %{tmp_dir: dir} do
       assert {:error, %URP.Error{reason: :io, message: message}} =
-               text({:binary, build_test_docx()}, output: fn _chunk -> raise "sink exploded" end)
+               text({:binary, build_test_docx()}, output: Path.join([dir, "missing", "out.txt"]))
 
-      assert message =~ "sink exploded"
+      assert message =~ "could not open output"
       assert {:ok, _text} = text({:binary, build_test_docx()})
     end
 
+    def handle_start(_event, _measurements, _metadata, test_pid),
+      do: send(test_pid, {:call_started, self()})
+
     test "because its caller was killed does not stop the next" do
+      :telemetry.attach("kill-test", [:urp, :call, :start], &__MODULE__.handle_start/4, self())
+      on_exit(fn -> :telemetry.detach("kill-test") end)
       docx = build_test_docx()
 
       for _ <- 1..5 do
         caller = spawn(fn -> text({:binary, docx}) end)
-        Process.sleep(5)
+        assert_receive {:call_started, ^caller}, 5_000
         Process.exit(caller, :kill)
       end
 
@@ -156,11 +147,12 @@ defmodule URPTest do
     end
 
     test "is seen through by the connection, which then takes the next" do
-      slow = fn _chunk -> Process.sleep(300) end
+      assert {:ok, _} = URP.version()
+      xlsx = File.read!("test/fixtures/sample1.xlsx")
 
       for _ <- 1..3 do
         assert {:error, %URP.Error{reason: :timeout}} =
-                 text({:binary, build_test_docx()}, output: slow, timeout: 100)
+                 URP.convert({:binary, xlsx}, filter: "calc_pdf_Export", timeout: 1)
 
         assert_receive {:drain, %{duration: duration}, %{result: :ok}}, 30_000
         assert duration > 0
@@ -206,13 +198,12 @@ defmodule URPTest do
         {:ok, "stubbed"}
       end)
 
-      assert {:ok, "stubbed"} =
-               URP.convert({:binary, "bytes"}, filter: "calc_pdf_Export", output: :binary)
+      assert {:ok, "stubbed"} = URP.convert({:binary, "bytes"}, filter: "calc_pdf_Export")
     end
 
     test "a task started by the test uses the test's stub" do
       URP.Test.stub(fn _input, _opts -> {:ok, "parent stub"} end)
-      task = Task.async(fn -> URP.convert({:binary, "bytes"}, filter: @pdf, output: :binary) end)
+      task = Task.async(fn -> URP.convert({:binary, "bytes"}, filter: @pdf) end)
 
       assert {:ok, "parent stub"} = Task.await(task)
     end
@@ -223,8 +214,7 @@ defmodule URPTest do
 
       pid =
         spawn(fn ->
-          receive do: (:go ->
-                         send(test, URP.convert({:binary, "b"}, filter: @pdf, output: :binary)))
+          receive do: (:go -> send(test, URP.convert({:binary, "b"}, filter: @pdf)))
         end)
 
       URP.Test.allow(self(), pid)
@@ -238,19 +228,23 @@ defmodule URPTest do
 
       for {opts, message} <- [
             {[output: :binary], ~r/required :filter option/},
-            {[filter: @pdf], ~r/required :output option/},
-            {[filter: @pdf, output: :binary, io: :stream], ~r/unknown options \[:io\]/},
+            {[filter: @pdf, io: :stream], ~r/unknown options \[:io\]/},
             {[filter: @pdf, output: {:invalid, :output}], ~r/invalid value for :output option/},
-            {[filter: @pdf, output: :binary, pool: "name"], ~r/invalid value for :pool option/}
+            {[filter: @pdf, output: fn _ -> :ok end], ~r/invalid value for :output option/},
+            {[filter: @pdf, pool: "name"], ~r/invalid value for :pool option/}
           ] do
         assert_raise NimbleOptions.ValidationError, message, fn ->
           URP.convert({:binary, "bytes"}, opts)
         end
       end
+
+      assert_raise FunctionClauseError, fn ->
+        apply(URP, :convert, [{:binary, 123}, [filter: @pdf]])
+      end
     end
 
     test "convert!/2 returns the result, and raises URP.Error on failure" do
-      opts = [filter: @pdf, output: :binary]
+      opts = [filter: @pdf]
 
       URP.Test.stub(fn _input, _opts -> {:ok, "bytes"} end)
       assert URP.convert!({:binary, "b"}, opts) == "bytes"
