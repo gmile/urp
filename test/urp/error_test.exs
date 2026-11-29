@@ -98,6 +98,9 @@ defmodule URP.ErrorTest do
       assert Exception.message(URP.Error.exception(reason: :unavailable)) ==
                "the pool is not running"
 
+      assert Exception.message(URP.Error.exception(reason: :overloaded)) ==
+               "the pool queue is full"
+
       assert Exception.message(URP.Error.exception(reason: :protocol_error)) =~
                "went wrong"
 

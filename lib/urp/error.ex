@@ -9,13 +9,22 @@ defmodule URP.Error do
     * `:timeout` — no answer arrived within `:timeout`
     * `:closed` — `soffice` closed the connection
     * `:unavailable` — the pool is not running
+    * `:overloaded` — the pool queue reached `:max_queue_size`
     * `:protocol_error` — the exchange with `soffice` went wrong (details logged)
     * a POSIX atom (such as `:econnrefused`) — socket failure
   """
 
   defexception [:reason, :message]
 
-  @type reason :: :uno | :io | :timeout | :closed | :unavailable | :protocol_error | :inet.posix()
+  @type reason ::
+          :uno
+          | :io
+          | :timeout
+          | :closed
+          | :unavailable
+          | :overloaded
+          | :protocol_error
+          | :inet.posix()
   @type t :: %__MODULE__{reason: reason(), message: String.t()}
 
   @impl true
@@ -29,6 +38,7 @@ defmodule URP.Error do
   defp describe(:timeout), do: "soffice did not answer in time"
   defp describe(:closed), do: "soffice closed the connection"
   defp describe(:unavailable), do: "the pool is not running"
+  defp describe(:overloaded), do: "the pool queue is full"
   defp describe(:protocol_error), do: "the exchange with soffice went wrong; see the log"
   defp describe(reason), do: "socket failed: #{:inet.format_error(reason)}"
 end
