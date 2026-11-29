@@ -25,16 +25,6 @@
         beam.hex
         beam.rebar3
       ];
-      version = lib.trim (builtins.readFile ./VERSION);
-      next =
-        let
-          bumped = part: toString (lib.toInt (part version) + 1);
-        in
-        {
-          major = "${bumped lib.versions.major}.0.0";
-          minor = "${lib.versions.major version}.${bumped lib.versions.minor}.0";
-          patch = "${lib.versions.majorMinor version}.${bumped lib.versions.patch}";
-        };
     in
     {
       packages = forAllSystems (
@@ -43,14 +33,19 @@
           release = pkgs.writeShellApplication {
             name = "release";
             runtimeInputs = [
+              pkgs.coreutils
               pkgs.gawk
               pkgs.git
+              pkgs.gnugrep
               pkgs.gnused
             ];
-            runtimeEnv = next;
             text = ''
+              version=$(tr -d '[:space:]' < VERSION)
+              IFS=. read -r major minor patch <<< "$version"
               case ''${1:-} in
-                major | minor | patch) version=''${!1} ;;
+                major) next="$((major + 1)).0.0" ;;
+                minor) next="$major.$((minor + 1)).0" ;;
+                patch) next="$major.$minor.$((patch + 1))" ;;
                 *) echo "usage: release major|minor|patch" >&2 && exit 1 ;;
               esac
               git fetch --quiet origin main
@@ -62,9 +57,11 @@
               fi
               awk '/^## \[Unreleased\]/ { open = 1; next } /^## / { exit } open && NF { found = 1 } END { exit !found }' CHANGELOG.md ||
                 { echo "CHANGELOG.md has nothing under [Unreleased]" >&2 && exit 1; }
-              sed --in-place "s/^## \[Unreleased\]$/## [Unreleased]\n\n## [v$version] - $(date --utc +%F)/" CHANGELOG.md
-              echo "$version" > VERSION
-              git commit --quiet VERSION CHANGELOG.md --message "Release v$version"
+              sed --in-place "s/^## \[Unreleased\]$/## [Unreleased]\n\n## [v$next] - $(date -u +%F)/" CHANGELOG.md
+              grep --fixed-strings --quiet "## [v$next]" CHANGELOG.md ||
+                { echo "failed to update CHANGELOG.md" >&2 && exit 1; }
+              printf '%s\n' "$next" > VERSION
+              git commit --quiet VERSION CHANGELOG.md --message "Release v$next"
               git push origin main
             '';
           };
@@ -73,20 +70,22 @@
             runtimeInputs = [
               beam.erlang
               beam.elixir_1_20
+              pkgs.coreutils
               pkgs.gh
               pkgs.git
+              pkgs.gnugrep
             ];
             runtimeEnv = {
               ERL_LIBS = "${beam.hex}/lib/erlang/lib";
               MIX_REBAR3 = "${beam.rebar3}/bin/rebar3";
-              VERSION = version;
             };
             text = ''
-              grep --fixed-strings --quiet "## [v$VERSION]" CHANGELOG.md
+              version=$(tr -d '[:space:]' < VERSION)
+              grep --fixed-strings --quiet "## [v$version]" CHANGELOG.md
               mix deps.get
               mix hex.audit
               mix hex.publish --yes
-              gh release create "v$VERSION" --target "$(git rev-parse HEAD)" --generate-notes
+              gh release create "v$version" --target "$(git rev-parse HEAD)" --generate-notes
             '';
           };
           soffice = pkgs.writeShellApplication {
@@ -98,11 +97,13 @@
               ];
             };
             text = ''
+              port="''${PORT:-2002}"
+              tmp="''${TMPDIR:-/tmp}"
               exec ${
                 if pkgs.stdenv.hostPlatform.isDarwin then pkgs.libreoffice-bin else pkgs.libreoffice
               }/bin/soffice --headless --norestore --nologo \
-                "-env:UserInstallation=file://''${TMPDIR:-/tmp}/urp-soffice" \
-                "--accept=socket,host=127.0.0.1,port=''${PORT:-2002},tcpNoDelay=1;urp;"
+                "-env:UserInstallation=file://''${tmp%/}/urp-soffice-$port" \
+                "--accept=socket,host=127.0.0.1,port=$port,tcpNoDelay=1;urp;"
             '';
           };
         }
@@ -119,7 +120,6 @@
               fileset = lib.fileset.unions [
                 ./mix.exs
                 ./mix.lock
-                ./VERSION
               ];
             };
             mixEnv = "";
@@ -135,35 +135,32 @@
               command,
               output ? "touch $out",
             }:
-            pkgs.stdenvNoCC.mkDerivation {
-              inherit name;
-              src = lib.fileset.toSource {
-                root = ./.;
-                fileset = lib.fileset.unions (
-                  [
-                    ./mix.exs
-                    ./mix.lock
-                  ]
-                  ++ files
-                );
-              };
-              nativeBuildInputs = mixTools beam ++ inputs;
-              MIX_ENV = env;
-              MIX_REBAR3 = "${beam.rebar3}/bin/rebar3";
-              HEX_OFFLINE = 1;
-              buildPhase = ''
+            pkgs.runCommand name
+              {
+                src = lib.fileset.toSource {
+                  root = ./.;
+                  fileset = lib.fileset.unions (
+                    [
+                      ./mix.exs
+                      ./mix.lock
+                    ]
+                    ++ files
+                  );
+                };
+                nativeBuildInputs = mixTools beam ++ inputs;
+                MIX_ENV = env;
+                MIX_REBAR3 = "${beam.rebar3}/bin/rebar3";
+                HEX_OFFLINE = 1;
+              }
+              ''
+                cp --recursive --no-preserve=mode "$src"/. .
                 export HOME=$TMPDIR MIX_DEPS_PATH=$PWD/deps
-                echo 0.0.0 > VERSION
                 ${setup}
-              '';
-              doCheck = true;
-              checkPhase = ''
                 runHook preCheck
                 ${command}
                 runHook postCheck
+                ${output}
               '';
-              installPhase = output;
-            };
           compiled = lib.genAttrs [ "dev" "test" ] (
             env:
             mix {
@@ -172,8 +169,8 @@
               setup = "cp --recursive --no-preserve=mode ${deps} deps";
               command = "mix deps.compile --no-deps-check";
               output = ''
-                mkdir $out
-                cp --recursive deps _build $out
+                mkdir "$out"
+                cp --recursive deps _build "$out"
               '';
             }
           );
@@ -186,17 +183,22 @@
             env = "dev";
             command = "mix dialyzer --plt";
             output = ''
-              mkdir $out
-              cp _build/plts/*.plt $out
+              mkdir "$out"
+              cp _build/plts/*.plt "$out"
             '';
           };
         in
         {
-          test = mix {
-            name = "test";
-            inputs = [ sofficeTestHook ];
+          lint = mix {
+            name = "lint";
             files = [
               ./.formatter.exs
+              ./VERSION
+              ./README.md
+              ./PERFORMANCE.md
+              ./CHANGELOG.md
+              ./LICENSE
+              ./benchmarks
               ./lib
               ./test
             ];
@@ -205,13 +207,24 @@
               mix compile --warnings-as-errors
               mix deps.unlock --check-unused
               mix xref graph --format cycles --label compile-connected --fail-above 0
-              mix test --warnings-as-errors --include integration
+              mix test --warnings-as-errors
+              mix hex.build --unpack -o "$TMPDIR/hex-pkg"
             '';
+          };
+          integration = mix {
+            name = "integration";
+            inputs = [ sofficeTestHook ];
+            files = [
+              ./lib
+              ./test
+            ];
+            command = "mix test --warnings-as-errors --only integration";
           };
           docs = mix {
             name = "docs";
             env = "dev";
             files = [
+              ./VERSION
               ./lib
               ./README.md
               ./PERFORMANCE.md
@@ -226,7 +239,7 @@
             files = [ ./lib ];
             command = ''
               mkdir _build/plts
-              cp ${plt}/* _build/plts
+              cp --no-preserve=mode ${plt}/* _build/plts
               mix dialyzer --no-check
             '';
           };
@@ -234,14 +247,10 @@
             pkgs.runCommand "nixfmt"
               {
                 nativeBuildInputs = [ pkgs.nixfmt ];
-                src = lib.fileset.toSource {
-                  root = ./.;
-                  fileset = lib.fileset.fileFilter (file: file.hasExt "nix") ./.;
-                };
               }
               ''
-                find $src -name '*.nix' -exec nixfmt --check {} +
-                touch $out
+                nixfmt --check ${./flake.nix}
+                touch "$out"
               '';
         }
       );
@@ -253,14 +262,11 @@
         {
           default = pkgs.mkShell {
             packages = mixTools beam ++ [
-              pkgs.fish
               pkgs.gh
-              pkgs.uv
+              pkgs.nixfmt
+              self.packages.${pkgs.stdenv.hostPlatform.system}.soffice
             ];
-
-            shellHook = ''
-              case $- in *i*) exec ${pkgs.fish}/bin/fish ;; esac
-            '';
+            MIX_REBAR3 = "${beam.rebar3}/bin/rebar3";
           };
         }
       );
