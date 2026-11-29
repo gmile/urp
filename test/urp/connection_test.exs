@@ -55,6 +55,9 @@ defmodule URP.ConnectionTest do
         <<_flags, 0, _::binary>> ->
           reply(sock, P.encode(:any, {{:interface, @interface}, oid}))
 
+        <<_flags, 2, _::binary>> ->
+          :ok
+
         <<_flags, function, _::binary>> when function in [3, 4] ->
           reply(sock, P.encode({:interface, @interface}, oid))
 
