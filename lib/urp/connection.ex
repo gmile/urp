@@ -100,38 +100,11 @@ defmodule URP.Connection do
         when returns: P.type() | [P.type()]
   def call(conn, oid, interface, function, args, returns) do
     query_interface(conn, oid, interface)
-    conn |> invoke(oid, interface, function, args) |> read(returns) |> known(returns)
+    conn |> invoke(oid, interface, function, args) |> read(returns)
   end
 
-  # soffice can be called on an object through an interface once it has
-  # handed the object over as that interface, which a method returning one
-  # does. Only a different interface has to be asked for.
-  defp known(oid, {:interface, interface}) when is_binary(oid) do
-    update(&%{&1 | queried: MapSet.put(&1.queried, {oid, interface})})
-    oid
-  end
-
-  defp known(value, _returns), do: value
-
-  @doc """
-  Tell soffice we are done with an object it handed us, so that it can let go
-  of it. There is no reply to wait for.
-
-  soffice counts a reference for each interface it has handed the object over
-  as, and each of those is given back.
-  """
-  @spec release(t(), String.t()) :: :ok
-  def release(conn, oid) do
-    {held, queried} = Enum.split_with(state().queried, &match?({^oid, _interface}, &1))
-    update(&%{&1 | queried: MapSet.new(queried)})
-
-    # Alone among requests, a release carries no current context.
-    for {^oid, interface} <- held do
-      P.send_frame(conn.sock, P.header(2, interface, oid, conn.tid))
-    end
-
-    :ok
-  end
+  @spec failed?() :: boolean()
+  def failed?, do: state().failure != nil
 
   @doc """
   Stop the job here if its caller has stopped waiting for it.
@@ -212,10 +185,8 @@ defmodule URP.Connection do
       true ->
         started = System.monotonic_time()
         silence = max(job.timeout, data.drain_timeout)
-        update(&%{&1 | queried: &1.bootstrapped})
-
-        {fate, result} =
-          attempt(fn -> job.fun.(%{data.conn | silence: silence, deadline: job.deadline}) end)
+        run_conn = %{data.conn | silence: silence, deadline: job.deadline}
+        {fate, result} = attempt(run_conn, fn -> job.fun.(run_conn) end)
 
         GenServer.reply(from, {result, started})
         if Queue.expired?(job.deadline), do: report_drain(data, job.deadline, fate, result)
@@ -256,8 +227,8 @@ defmodule URP.Connection do
   defp connect(address, data) do
     Process.put(__MODULE__, %{
       reader: P.reader(),
-      queried: MapSet.new(),
-      bootstrapped: MapSet.new(),
+      refs: %{},
+      base_refs: %{},
       failure: nil,
       dirty: false
     })
@@ -283,7 +254,7 @@ defmodule URP.Connection do
           chunk_size: data.chunk_size
         }
 
-        case attempt(fn -> bootstrap(conn, data.settings) end) do
+        case attempt(conn, fn -> bootstrap(conn, data.settings) end) do
           {:keep, {:ok, conn}} ->
             {:ok, conn}
 
@@ -299,22 +270,43 @@ defmodule URP.Connection do
 
   ## Jobs
 
-  # What a job comes to, and whether the connection is still in step with
-  # soffice afterwards. Anything unforeseen leaves that unknown.
-  defp attempt(fun) do
-    {:keep, {:ok, fun.()}}
+  defp attempt(conn, fun) do
+    result = fun.()
+    {release_refs(conn), {:ok, result}}
   rescue
     e in URP.Error ->
-      if e.reason in [:uno, :io] and not state().dirty,
-        do: {:keep, {:error, e}},
-        else: {:drop, {:error, state().failure || e}}
+      if e.reason in [:uno, :io] and not state().dirty do
+        {release_refs(conn), {:error, e}}
+      else
+        {:drop, {:error, state().failure || e}}
+      end
   catch
     :throw, :abandoned ->
-      {:keep, {:error, URP.Error.exception(reason: :timeout)}}
+      {release_refs(conn), {:error, URP.Error.exception(reason: :timeout)}}
 
     kind, reason ->
       Logger.error(Exception.format(kind, reason, __STACKTRACE__))
       {:drop, {:error, URP.Error.exception(reason: :protocol_error)}}
+  end
+
+  # Send one-way `release` frames for every UNO reference acquired past `base_refs`.
+  defp release_refs(conn) do
+    %{refs: refs, base_refs: base, failure: failure} = state()
+
+    if is_nil(failure) do
+      for {{oid, interface}, count} <- refs,
+          extra = count - Map.get(base, {oid, interface}, 0),
+          extra > 0,
+          _ <- 1..extra do
+        P.send_frame(conn.sock, P.header(2, interface, oid, conn.tid))
+      end
+
+      update(&%{&1 | refs: base})
+    end
+
+    :keep
+  rescue
+    URP.Error -> :drop
   end
 
   defp report_drain(data, deadline, fate, result) do
@@ -333,12 +325,12 @@ defmodule URP.Connection do
   defp query_interface(_conn, _oid, @interface), do: :ok
 
   defp query_interface(conn, oid, interface) do
-    if not MapSet.member?(state().queried, {oid, interface}) do
+    if not is_map_key(state().refs, {oid, interface}) do
       if conn |> invoke(oid, @interface, 0, type: interface) |> read(:any) == nil do
         raise URP.Error, reason: :uno, message: "queryInterface returned void for #{interface}"
       end
 
-      update(&%{&1 | queried: MapSet.put(&1.queried, {oid, interface})})
+      update(&%{&1 | refs: Map.put_new(&1.refs, {oid, interface}, 0)})
     end
 
     :ok
@@ -370,15 +362,21 @@ defmodule URP.Connection do
   defp read(body, returns), do: body |> read([returns]) |> hd()
 
   defp decode_return(:any, rest) do
-    {value, _interface, rest, reader} = P.decode_any(rest, state().reader)
+    {value, interface, rest, reader} = P.decode_any(rest, state().reader)
     update(&%{&1 | reader: reader})
+    if is_binary(value) and is_binary(interface), do: track_ref(value, interface)
     {value, rest}
   end
 
   defp decode_return(type, rest) do
     {value, rest, reader} = P.decode(type, rest, state().reader)
     update(&%{&1 | reader: reader})
+    with {:interface, interface} when is_binary(value) <- type, do: track_ref(value, interface)
     {value, rest}
+  end
+
+  defp track_ref(oid, interface) do
+    update(&%{&1 | refs: Map.update(&1.refs, {oid, interface}, 1, fn n -> n + 1 end)})
   end
 
   # soffice holds no object of ours, so after the handshake the only thing it
@@ -453,7 +451,7 @@ defmodule URP.Connection do
 
     conn = %{conn | context: context, service_manager: service_manager, desktop: desktop}
     query_interface(conn, desktop, "com.sun.star.frame.XComponentLoader")
-    update(&%{&1 | bootstrapped: &1.queried})
+    update(&%{&1 | base_refs: &1.refs})
     if settings != [], do: URP.Bridge.apply_settings(conn, settings)
     conn
   end

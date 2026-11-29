@@ -65,30 +65,24 @@ defmodule URP.Bridge do
         conn.context
       ])
 
+    Connection.checkpoint(conn)
+    props = properties(Hidden: true, InputStream: {:object, stream})
+
+    document =
+      uno(conn, conn.desktop, :load_component_from_url, ["private:stream", "_blank", 0, props]) ||
+        raise URP.Error, reason: :uno, message: "soffice could not load the document"
+
     try do
-      Connection.checkpoint(conn)
-      props = properties(Hidden: true, InputStream: {:object, stream})
-
-      document =
-        uno(conn, conn.desktop, :load_component_from_url, ["private:stream", "_blank", 0, props]) ||
-          raise URP.Error, reason: :uno, message: "soffice could not load the document"
-
-      try do
-        fun.(document)
-      after
-        dispose(conn, document)
-      end
+      fun.(document)
     after
-      Connection.release(conn, stream)
+      dispose(conn, document)
     end
   end
 
   defp dispose(conn, document) do
-    uno(conn, document, :dispose)
+    if not Connection.failed?(), do: uno(conn, document, :dispose)
   rescue
     e in URP.Error -> if e.reason == :uno, do: :ok, else: reraise(e, __STACKTRACE__)
-  after
-    Connection.release(conn, document)
   end
 
   defp read({:binary, bytes}), do: bytes
@@ -102,15 +96,10 @@ defmodule URP.Bridge do
 
   defp store(conn, document, props, output) do
     pipe = create_instance(conn, "com.sun.star.io.Pipe")
-
-    try do
-      props = properties(props ++ [OutputStream: {:object, pipe}])
-      uno(conn, document, :store_to_url, ["private:stream", props])
-      Connection.checkpoint(conn)
-      collect(conn, pipe, output)
-    after
-      Connection.release(conn, pipe)
-    end
+    props = properties(props ++ [OutputStream: {:object, pipe}])
+    uno(conn, document, :store_to_url, ["private:stream", props])
+    Connection.checkpoint(conn)
+    collect(conn, pipe, output)
   end
 
   defp collect(conn, pipe, :binary),
