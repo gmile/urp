@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** Pools are started explicitly in your supervision tree (`{URP, host: "soffice", port: 2002, pool_size: 2}`, or `URP` for defaults), replacing `config :urp, :default` / `config :urp, :pools` and lazy pool startup. Multiple pools take distinct `:name`s and are selected with `:pool`. Pool options are validated on start with `NimbleOptions`.
+- **Breaking:** Every failure returns `{:error, %URP.Error{reason: reason, message: message}}` with a structured `:reason` (`:uno`, `:io`, `:timeout`, `:closed`, `:unavailable`, `:protocol_error`, or a POSIX atom). `URP.SocketError` is removed.
+- **Breaking:** `:output` defaults to `:binary` and accepts `:binary` or a file path; `:output` callback functions are removed.
+- **Breaking:** `:settings` is now a pool option applied once when a connection bootstraps, rather than a per-`convert/2` option.
+- **Breaking:** Diagnostics are trimmed to `URP.version/1` and `URP.filters/1` (`locale`, `services`, `types`, and all `!` diagnostic variants are removed).
+- `URP.Connection` uses `GenServer` with `active: :once` while idle (detecting `soffice` restarts proactively), sets `nodelay: true`, and supports IPv6 alongside IPv4.
+- `URP.Test.Ownership` starts lazily on first `URP.Test.stub/1` or `URP.Test.allow/2`, avoiding a global process call on production conversions.
+
+### Fixed
+
+- Automatically release all non-bootstrapped UNO object references (tracked by refcount, including `:any` object returns) when a job finishes, fixing UNO reference leaks in diagnostics and `:settings`.
+- Sync `:global` only on node joins instead of on every lease acquisition, scope `:pg` wakeup groups per `soffice` process, yield on release when remote nodes or other pools are waiting, fail callers immediately with `:closed` if a connection crashes mid-job, and prune dead callers and expired jobs across the full queue.
+- Honor `:drain_timeout` when caller `:timeout` is `:infinity`, and avoid reconnecting after a dropped job during pool shutdown.
+- Check `File.close/1` errors when writing output files, guard against empty/over-read chunk loops, and check for caller timeout between read chunks.
+- Encode 64-bit integers as UNO `:hyper`, query `XStorable` instead of `XStorable2`, enforce strict URP reader cache lookups, and drop/reconnect when a derived UNO exception leaves unread trailing fields.
+
 ## [v0.13.0] - 2026-11-27
 
 The connection handling is rewritten. `URP.convert/2` and the diagnostics keep their shape, but
