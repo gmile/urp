@@ -1,27 +1,39 @@
 defmodule URP.ConnectionTest do
   use ExUnit.Case, async: false
 
-  alias URP.Protocol, as: P
   alias URP.{Bridge, Connection, Pool}
+  alias URP.Protocol, as: P
 
   # A soffice that speaks just enough URP to connect to and ask for its
-  # services, and that misbehaves on request: `script` says what to do with
-  # each such ask, in order, and then it answers.
+  # filters, and follows `script` on each call: `nil` (reply immediately),
+  # `:hang_up`, `:say_nothing`, or `:gate` (pause until the test sends
+  # `:reply` or `:hang_up`).
   defmodule FakeSoffice do
     @interface "com.sun.star.uno.XInterface"
 
     def start(script, opts \\ []) do
       {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
       {:ok, port} = :inet.port(listen)
-      {:ok, script} = Agent.start_link(fn -> script end)
       oid = Keyword.get_lazy(opts, :oid, fn -> "fake-#{System.unique_integer([:positive])}" end)
       notify = Keyword.get(opts, :notify)
-      spawn_link(fn -> accept(listen, script, oid, notify) end)
+
+      ExUnit.Callbacks.start_supervised!(%{
+        id: {__MODULE__, port},
+        start: {Task, :start_link, [fn -> run(listen, script, oid, notify) end]},
+        restart: :temporary
+      })
+
       port
+    end
+
+    defp run(listen, script, oid, notify) do
+      {:ok, script} = Agent.start_link(fn -> script end)
+      accept(listen, script, oid, notify)
     end
 
     defp accept(listen, script, oid, notify) do
       {:ok, sock} = :gen_tcp.accept(listen)
+      if notify, do: send(notify, {:accepted, oid, sock})
 
       spawn_link(fn ->
         try do
@@ -47,11 +59,16 @@ defmodule URP.ConnectionTest do
       recv_frame(sock, 1_000)
     end
 
+    defp recv_frame(sock, timeout \\ 5_000) do
+      {1, payload} = P.recv_block(sock, timeout)
+      payload
+    end
+
     # Our requests carry the function in their second byte. queryInterface (0)
-    # is answered with an object in an any, the calls that make objects (3, 4)
-    # with an object, and the ask for filters (6) as the script says.
+    # is answered with an object in an any, release (2) is one-way, object
+    # creation calls (3, 4) return an object, and filters (6) follow `script`.
     defp serve(sock, script, oid, notify) do
-      case recv_frame(sock, 5_000) do
+      case recv_frame(sock) do
         <<_flags, 0, _::binary>> ->
           reply(sock, P.encode(:any, {{:interface, @interface}, oid}))
 
@@ -62,44 +79,32 @@ defmodule URP.ConnectionTest do
           reply(sock, P.encode({:interface, @interface}, oid))
 
         <<_flags, 6, _::binary>> ->
-          if notify, do: send(notify, {:call, :start, oid})
           filters = P.encode({:sequence, :string}, ["a", "b"])
-          step = Agent.get_and_update(script, &List.pop_at(&1, 0))
-          if match?({:after, _}, step), do: Process.sleep(elem(step, 1))
-          if step == :say_nothing, do: Process.sleep(2_000)
-          if notify, do: send(notify, {:call, :stop, oid})
 
-          if step in [nil, :answer_then_hang_up] or match?({:after, _}, step),
-            do: reply(sock, filters)
+          case Agent.get_and_update(script, &List.pop_at(&1, 0)) do
+            nil ->
+              reply(sock, filters)
 
-          if step in [:hang_up, :answer_then_hang_up], do: :gen_tcp.close(sock)
+            :hang_up ->
+              :gen_tcp.close(sock)
+
+            :say_nothing ->
+              receive do: (:never -> :ok)
+
+            :gate ->
+              send(notify, {:gated, oid, self()})
+
+              receive do
+                :reply -> reply(sock, filters)
+                :hang_up -> :gen_tcp.close(sock)
+              end
+          end
       end
 
       serve(sock, script, oid, notify)
     end
 
     defp reply(sock, body), do: P.send_frame(sock, [<<0x80>>, body])
-    defp recv_frame(sock, timeout), do: elem(P.recv_block(sock, timeout), 1)
-
-    def peak_concurrency(count) do
-      for _ <- 1..(count * 2), reduce: {%{}, %{}, 0, 0} do
-        {cur, peaks, total, total_peak} ->
-          receive do
-            {:call, :start, oid} ->
-              n = Map.get(cur, oid, 0) + 1
-              t = total + 1
-
-              {Map.put(cur, oid, n), Map.update(peaks, oid, n, &max(&1, n)), t,
-               max(total_peak, t)}
-
-            {:call, :stop, oid} ->
-              {Map.update!(cur, oid, &(&1 - 1)), peaks, total - 1, total_peak}
-          after
-            5_000 -> raise "timed out waiting for FakeSoffice call events"
-          end
-      end
-      |> then(fn {_cur, peaks, _total, total_peak} -> {peaks, total_peak} end)
-    end
   end
 
   defp start_pool(script, opts \\ []) do
@@ -118,6 +123,31 @@ defmodule URP.ConnectionTest do
 
   defp filters(pool, opts \\ []), do: Pool.run(pool, :filters, opts, &Bridge.filters/1)
 
+  defp wait_until(pred, deadline \\ System.monotonic_time(:millisecond) + 2_000) do
+    cond do
+      pred.() ->
+        :ok
+
+      System.monotonic_time(:millisecond) > deadline ->
+        flunk("timed out waiting for condition")
+
+      true ->
+        :erlang.yield()
+        wait_until(pred, deadline)
+    end
+  end
+
+  defp wait_idle(pool), do: wait_until(fn -> :sys.get_state(pool).ready != [] end)
+
+  defp wait_shutdown_queued(conn) do
+    wait_until(fn ->
+      case Process.info(conn, :messages) do
+        {:messages, msgs} -> Enum.any?(msgs, &match?({:EXIT, _, :shutdown}, &1))
+        nil -> true
+      end
+    end)
+  end
+
   def drained(_event, _measurements, meta, test), do: send(test, {:drain, meta.result})
 
   describe "a connection" do
@@ -132,11 +162,37 @@ defmodule URP.ConnectionTest do
       assert filters(pool) == {:ok, ["a", "b"]}
     end
 
-    test "reconnects before a job if soffice hung up while it was idle" do
-      pool = start_pool([:answer_then_hang_up])
+    test "reconnects in the background when soffice hangs up while idle" do
+      port = FakeSoffice.start([], oid: "idle-drop", notify: self())
+      pool = start_pool([], port: port)
+
+      assert_receive {:accepted, "idle-drop", sock}, 1_000
+      assert filters(pool) == {:ok, ["a", "b"]}
+      wait_idle(pool)
+
+      :gen_tcp.close(sock)
+      assert_receive {:accepted, "idle-drop", _sock2}, 1_000
+      assert filters(pool) == {:ok, ["a", "b"]}
+    end
+
+    test "reconnects in the background when unexpected bytes arrive while idle" do
+      port = FakeSoffice.start([], oid: "idle-rel", notify: self())
+      pool = start_pool([], port: port)
+
+      assert_receive {:accepted, "idle-rel", sock}, 1_000
+      assert filters(pool) == {:ok, ["a", "b"]}
+      wait_idle(pool)
+
+      P.send_frame(sock, P.header(2, "com.sun.star.uno.XInterface", "idle-rel", "tid"))
+      assert_receive {:accepted, "idle-rel", _sock2}, 1_000
+      assert filters(pool) == {:ok, ["a", "b"]}
+    end
+
+    test "honors drain_timeout even when caller timeout is :infinity" do
+      pool = start_pool([nil, :say_nothing], drain_timeout: 150)
 
       assert filters(pool) == {:ok, ["a", "b"]}
-      Process.sleep(50)
+      assert {:error, %URP.Error{reason: :timeout}} = filters(pool, timeout: :infinity)
       assert filters(pool) == {:ok, ["a", "b"]}
     end
 
@@ -149,26 +205,53 @@ defmodule URP.ConnectionTest do
       )
 
       on_exit(fn -> :telemetry.detach("connection-test") end)
-      pool = start_pool([:say_nothing], drain_timeout: 200)
+      pool = start_pool([nil, :say_nothing], drain_timeout: 200)
 
+      assert filters(pool) == {:ok, ["a", "b"]}
       assert {:error, %URP.Error{reason: :timeout}} = filters(pool, timeout: 50)
       assert_receive {:drain, {:error, %URP.Error{reason: :timeout}}}, 1_000
       assert filters(pool) == {:ok, ["a", "b"]}
     end
 
     test "finishes the job in hand when its pool is stopped" do
-      pool = start_pool(after: 200)
+      port = FakeSoffice.start([:gate], oid: "shutdown-ok", notify: self())
+      pool = start_pool([], port: port)
+
       job = Task.async(fn -> filters(pool) end)
-      Process.sleep(50)
+      assert_receive {:gated, "shutdown-ok", handler}, 1_000
+      [conn] = Map.keys(:sys.get_state(pool).held)
+
+      spawn_link(fn ->
+        wait_shutdown_queued(conn)
+        send(handler, :reply)
+      end)
 
       stop_supervised!(pool)
-
       assert Task.await(job) == {:ok, ["a", "b"]}
     end
 
+    test "does not reconnect after a drop when its pool is shutting down" do
+      port = FakeSoffice.start([:gate], oid: "shutdown-drop", notify: self())
+      pool = start_pool([], port: port)
+
+      assert_receive {:accepted, "shutdown-drop", _sock}, 1_000
+      job = Task.async(fn -> filters(pool) end)
+      assert_receive {:gated, "shutdown-drop", handler}, 1_000
+      [conn] = Map.keys(:sys.get_state(pool).held)
+
+      spawn_link(fn ->
+        wait_shutdown_queued(conn)
+        send(handler, :hang_up)
+      end)
+
+      stop_supervised!(pool)
+      assert {:error, %URP.Error{reason: :closed}} = Task.await(job)
+      refute_receive {:accepted, "shutdown-drop", _}, 100
+    end
+
     test "serializes jobs per soffice across connections and pools, while running distinct ones in parallel" do
-      port1 = FakeSoffice.start(List.duplicate({:after, 60}, 6), oid: "s1", notify: self())
-      port2 = FakeSoffice.start(List.duplicate({:after, 60}, 2), oid: "s2", notify: self())
+      port1 = FakeSoffice.start(List.duplicate(:gate, 4), oid: "s1", notify: self())
+      port2 = FakeSoffice.start(List.duplicate(:gate, 2), oid: "s2", notify: self())
 
       pool_a = start_pool([], port: port1, pool_size: 3)
       pool_b = start_pool([], port: port1, pool_size: 2)
@@ -178,8 +261,24 @@ defmodule URP.ConnectionTest do
         for pool <- [pool_a, pool_a, pool_b, pool_b, pool_c, pool_c],
             do: Task.async(fn -> filters(pool) end)
 
+      # Both distinct soffices enter a call simultaneously while neither runs >1 at a time.
+      assert_receive {:gated, "s1", h1}, 1_000
+      assert_receive {:gated, "s2", h2}, 1_000
+      refute_receive {:gated, _, _}, 50
+
+      send(h2, :reply)
+      assert_receive {:gated, "s2", h2_next}, 1_000
+      send(h2_next, :reply)
+
+      Enum.reduce(1..3, h1, fn _, prev ->
+        send(prev, :reply)
+        assert_receive {:gated, "s1", next}, 1_000
+        refute_receive {:gated, "s1", _}, 10
+        next
+      end)
+      |> send(:reply)
+
       assert Enum.all?(Task.await_many(tasks, 5_000), &(&1 == {:ok, ["a", "b"]}))
-      assert {%{"s1" => 1, "s2" => 1}, 2} = FakeSoffice.peak_concurrency(6)
     end
   end
 
@@ -188,26 +287,37 @@ defmodule URP.ConnectionTest do
       lookup = :inet_db.res_option(:lookup)
       :inet_db.set_lookup([:file | lookup])
       name = "soffice-#{System.unique_integer([:positive])}"
-      :inet_db.add_host({127, 0, 0, 2}, [String.to_charlist(name)])
-      :inet_db.add_host({127, 0, 0, 1}, [String.to_charlist(name)])
+      v6_name = "soffice-v6-#{System.unique_integer([:positive])}"
+      :inet_db.add_host({127, 0, 0, 102}, [String.to_charlist(name)])
+      :inet_db.add_host({127, 0, 0, 101}, [String.to_charlist(name)])
+      :inet_db.add_host({0xFD00, 0, 0, 0, 0, 0, 0, 2}, [String.to_charlist(v6_name)])
+      :inet_db.add_host({0xFD00, 0, 0, 0, 0, 0, 0, 1}, [String.to_charlist(v6_name)])
 
       on_exit(fn ->
-        :inet_db.del_host({127, 0, 0, 1})
-        :inet_db.del_host({127, 0, 0, 2})
+        :inet_db.del_host({127, 0, 0, 101})
+        :inet_db.del_host({127, 0, 0, 102})
+        :inet_db.del_host({0xFD00, 0, 0, 0, 0, 0, 0, 1})
+        :inet_db.del_host({0xFD00, 0, 0, 0, 0, 0, 0, 2})
         :inet_db.set_lookup(lookup)
       end)
 
-      %{name: name}
+      %{name: name, v6_name: v6_name}
     end
 
-    test "gives each connection of a pool the next address in turn", %{name: name} do
-      assert Connection.address(name, 0) == "127.0.0.1"
-      assert Connection.address(name, 1) == "127.0.0.2"
-      assert Connection.address(name, 2) == "127.0.0.1"
+    test "gives each connection of a pool the next IPv4 address in turn", %{name: name} do
+      assert Connection.address(name, 0) == {127, 0, 0, 101}
+      assert Connection.address(name, 1) == {127, 0, 0, 102}
+      assert Connection.address(name, 2) == {127, 0, 0, 101}
     end
 
-    test "passes an address literal through" do
-      assert Connection.address("127.0.0.1", 3) == "127.0.0.1"
+    test "resolves IPv6-only hosts in turn", %{v6_name: v6_name} do
+      assert Connection.address(v6_name, 0) == {0xFD00, 0, 0, 0, 0, 0, 0, 1}
+      assert Connection.address(v6_name, 1) == {0xFD00, 0, 0, 0, 0, 0, 0, 2}
+    end
+
+    test "parses IPv4 and IPv6 literals directly" do
+      assert Connection.address("127.0.0.1", 3) == {127, 0, 0, 1}
+      assert Connection.address("::1", 3) == {0, 0, 0, 0, 0, 0, 0, 1}
     end
 
     test "falls back to the name itself when resolution fails" do

@@ -1,25 +1,14 @@
 defmodule URP.Connection do
   @moduledoc false
 
-  # A connection to soffice, and the process that owns it.
+  # A TCP connection to soffice and the process that owns it.
   #
-  # soffice cannot be interrupted. It finishes every call it was sent, and keeps
-  # what the call made — a loaded document, the bytes it came from — until it is told to
-  # let go. So the connection runs each job to the end in its own process,
-  # whether or not anyone is still waiting for the result, and a job releases
-  # what it opened in `after` blocks. The same holds at shutdown: the process
-  # traps exits and stops once the job in hand is done.
-  #
-  # The process is either disconnected, trying to connect with a growing delay
-  # between attempts, or connected, in which case it asks its pool's queue for
-  # a job, runs it, answers the caller and asks again. A socket failure sends
-  # it back to connecting.
-  #
-  # Inside a job, `call/6` makes a UNO call and returns its result. It raises
-  # `URP.Error` when soffice answers with an exception, which leaves the
-  # connection good, and `URP.SocketError` when the socket gives out.
+  # soffice cannot be interrupted: it finishes every call it was sent and keeps
+  # what it made until told to let go. So each connection runs jobs to the end
+  # in its own process, releases all non-bootstrapped UNO refs afterwards, and
+  # traps exits to finish any in-flight job on shutdown.
 
-  @behaviour :gen_statem
+  use GenServer, shutdown: 30_000
 
   alias URP.Protocol, as: P
   alias URP.Queue
@@ -63,39 +52,16 @@ defmodule URP.Connection do
     settings: []
   ]
 
-  # How long a job in hand gets to finish when the pool shuts down.
-  @shutdown 30_000
-
-  # What changes while a job runs and must survive a raise half way through
-  # it: what soffice has cached, the interfaces objects are known by, and the
-  # first socket failure. Hence the process dictionary, not the job's arguments.
+  # Per-job mutable state that must survive a raise partway through: reader
+  # caches, known interfaces / UNO refcounts, and socket failure / dirty flags.
   defp state, do: Process.get(__MODULE__)
   defp update(fun), do: Process.put(__MODULE__, fun.(state()))
 
-  @doc """
-  Start a connection that takes its jobs from `:queue`.
-
-  Options: `:host`, `:port`, `:index` (which of the addresses `:host` resolves
-  to this connection takes), `:connect_timeout`, `:send_timeout`,
-  `:drain_timeout`, `:chunk_size`, `:backoff_initial` and `:backoff_max`.
-  """
-  @spec start_link(keyword()) :: :gen_statem.start_ret()
-  def start_link(opts), do: :gen_statem.start_link(__MODULE__, opts, [])
-
-  @doc false
-  def child_spec(opts) do
-    %{id: __MODULE__, start: {__MODULE__, :start_link, [opts]}, shutdown: @shutdown}
-  end
+  @spec start_link(keyword()) :: GenServer.on_start()
+  def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
   ## Inside a job
 
-  @doc """
-  Call a method on a remote object and return what it returns.
-
-  `function` is the method's position in `interface`. `args` are `{type, value}`
-  pairs and `returns` a type, or a list of them for a method with out
-  parameters; see `URP.Protocol` for both.
-  """
   @spec call(t(), String.t(), String.t(), byte(), [{P.type(), term()}], returns) :: term()
         when returns: P.type() | [P.type()]
   def call(conn, oid, interface, function, args, returns) do
@@ -106,47 +72,35 @@ defmodule URP.Connection do
   @spec failed?() :: boolean()
   def failed?, do: state().failure != nil
 
-  @doc """
-  Stop the job here if its caller has stopped waiting for it.
-
-  For the points between the steps of a job, where going on would be work
-  nobody wants. What the job has opened so far is released as it unwinds.
-  """
   @spec checkpoint(t()) :: :ok
-  def checkpoint(conn) do
-    if Queue.expired?(conn.deadline), do: throw(:abandoned), else: :ok
-  end
+  def checkpoint(conn), do: if(Queue.expired?(conn.deadline), do: throw(:abandoned), else: :ok)
 
-  ## States
+  ## Callbacks
 
-  @impl :gen_statem
-  def callback_mode, do: :state_functions
-
-  @impl :gen_statem
+  @impl GenServer
   def init(opts) do
     Process.flag(:trap_exit, true)
-
-    data =
-      @defaults
-      |> Keyword.merge(opts)
-      |> Map.new()
-      |> Map.merge(%{address: nil, conn: nil})
-
-    {:ok, :disconnected, data, {:next_event, :internal, {:connect, 1}}}
+    send(self(), {:connect, 1})
+    {:ok, @defaults |> Keyword.merge(opts) |> Map.new() |> Map.merge(%{address: nil, conn: nil})}
   end
 
-  @doc false
-  def disconnected(type, {:connect, attempt}, data) when type in [:internal, :state_timeout] do
+  @impl GenServer
+  def terminate(_reason, %{conn: %__MODULE__{sock: sock}}), do: :gen_tcp.close(sock)
+  def terminate(_reason, _data), do: :ok
+
+  @impl GenServer
+  def handle_info({:connect, attempt}, %{conn: nil} = data) do
     address = address(data.host, data.index)
+    formatted = if is_tuple(address), do: List.to_string(:inet.ntoa(address)), else: address
 
     case connect(address, data) do
       {:ok, conn} ->
-        {:next_state, :connected, %{data | conn: conn, address: address},
-         {:next_event, :internal, :ready}}
+        send(self(), :ready)
+        {:noreply, %{data | conn: conn, address: formatted}}
 
       {:error, reason} ->
         delay = min(data.backoff_initial * Integer.pow(2, min(attempt - 1, 30)), data.backoff_max)
-        meta = %{host: data.host, address: address, port: data.port, reason: reason}
+        meta = %{host: data.host, address: formatted, port: data.port, reason: reason}
         :telemetry.execute([:urp, :connection, :retry], %{attempt: attempt, delay: delay}, meta)
 
         Logger.warning(
@@ -154,73 +108,106 @@ defmodule URP.Connection do
           Map.to_list(Map.delete(meta, :reason))
         )
 
-        {:keep_state_and_data, {:state_timeout, delay, {:connect, attempt + 1}}}
+        Process.send_after(self(), {:connect, attempt + 1}, delay)
+        {:noreply, data}
     end
   end
 
-  def disconnected(:info, {:job, from, job}, data) do
-    Queue.requeue(data.queue, from, job)
-    :keep_state_and_data
+  def handle_info(:ready, %{conn: %__MODULE__{} = conn} = data) do
+    case :inet.setopts(conn.sock, active: :once) do
+      :ok ->
+        Queue.ready(data.queue, conn.context)
+        {:noreply, data}
+
+      {:error, _} ->
+        {:noreply, drop(data)}
+    end
   end
 
-  def disconnected(:info, _message, _data), do: :keep_state_and_data
+  def handle_info({:tcp_closed, sock}, %{conn: %__MODULE__{sock: sock}} = data),
+    do: {:noreply, drop(data)}
 
-  @doc false
-  def connected(:internal, :ready, data) do
-    Queue.ready(data.queue, data.conn.context)
-    :keep_state_and_data
-  end
+  def handle_info({tag, sock, _}, %{conn: %__MODULE__{sock: sock}} = data)
+      when tag in [:tcp, :tcp_error],
+      do: {:noreply, drop(data)}
 
-  def connected(:info, {:job, from, job}, data) do
+  def handle_info({:job, from, job}, %{conn: %__MODULE__{} = conn} = data) do
     cond do
       Queue.expired?(job.deadline) ->
-        {:keep_state_and_data, {:next_event, :internal, :ready}}
+        send(self(), :ready)
+        {:noreply, data}
 
-      # A passive socket does not say when the other end has gone, which after
-      # a soffice restart is every idle connection. Asking it for nothing tells.
-      :gen_tcp.recv(data.conn.sock, 0, 0) != {:error, :timeout} ->
+      take_passive(conn.sock) != :ok ->
         Queue.requeue(data.queue, from, job)
-        reconnect(data)
+        {:noreply, reconnect(data)}
 
       true ->
         started = System.monotonic_time()
-        silence = max(job.timeout, data.drain_timeout)
-        run_conn = %{data.conn | silence: silence, deadline: job.deadline}
+
+        silence =
+          if is_integer(job.timeout),
+            do: max(job.timeout, data.drain_timeout),
+            else: data.drain_timeout
+
+        run_conn = %{conn | silence: silence, deadline: job.deadline}
         {fate, result} = attempt(run_conn, fn -> job.fun.(run_conn) end)
 
         GenServer.reply(from, {result, started})
         if Queue.expired?(job.deadline), do: report_drain(data, job.deadline, fate, result)
 
-        case fate do
-          :keep ->
-            {:keep_state_and_data, {:next_event, :internal, :ready}}
-
-          :drop ->
-            Queue.release(data.queue)
-            reconnect(data)
+        if fate == :keep do
+          send(self(), :ready)
+          {:noreply, data}
+        else
+          {:noreply, drop(data)}
         end
     end
   end
 
-  def connected(:info, _message, _data), do: :keep_state_and_data
+  def handle_info({:job, from, job}, data) do
+    Queue.requeue(data.queue, from, job)
+    {:noreply, data}
+  end
+
+  def handle_info(_message, data), do: {:noreply, data}
+
+  defp drop(data) do
+    Queue.release(data.queue)
+    reconnect(data)
+  end
 
   defp reconnect(data) do
     :gen_tcp.close(data.conn.sock)
-    {:next_state, :disconnected, %{data | conn: nil}, {:next_event, :internal, {:connect, 1}}}
+    send(self(), {:connect, 1})
+    %{data | conn: nil}
   end
 
-  # The i-th connection of a pool takes the i-th address its host resolves to,
-  # so a pool behind a round-robin name reaches every soffice behind it.
-  @doc false
-  @spec address(String.t(), non_neg_integer()) :: String.t()
+  defp take_passive(sock) do
+    case :inet.setopts(sock, active: false) do
+      :ok ->
+        receive do
+          {:tcp_closed, ^sock} -> :dead
+          {tag, ^sock, _} when tag in [:tcp, :tcp_error] -> :dead
+        after
+          0 -> :ok
+        end
+
+      {:error, _} ->
+        :dead
+    end
+  end
+
+  @spec address(String.t(), non_neg_integer()) :: :inet.ip_address() | String.t()
   def address(host, index) do
-    case :inet.getaddrs(String.to_charlist(host), :inet) do
+    charlist = String.to_charlist(host)
+
+    with {:error, _} <- :inet.getaddrs(charlist, :inet),
+         {:error, _} <- :inet.getaddrs(charlist, :inet6) do
+      host
+    else
       {:ok, addresses} ->
         addresses = addresses |> Enum.uniq() |> Enum.sort()
-        addresses |> Enum.at(rem(index, length(addresses))) |> :inet.ntoa() |> List.to_string()
-
-      {:error, _reason} ->
-        host
+        Enum.at(addresses, rem(index, length(addresses)))
     end
   end
 
@@ -236,16 +223,14 @@ defmodule URP.Connection do
     socket_opts = [
       :binary,
       active: false,
+      nodelay: true,
       send_timeout: data.send_timeout,
       send_timeout_close: true
     ]
 
-    case :gen_tcp.connect(
-           String.to_charlist(address),
-           data.port,
-           socket_opts,
-           data.connect_timeout
-         ) do
+    target = if is_tuple(address), do: address, else: String.to_charlist(address)
+
+    case :gen_tcp.connect(target, data.port, socket_opts, data.connect_timeout) do
       {:ok, sock} ->
         conn = %__MODULE__{
           sock: sock,
@@ -310,13 +295,17 @@ defmodule URP.Connection do
   end
 
   defp report_drain(data, deadline, fate, result) do
-    outcome = if fate == :keep, do: :ok, else: result
     overrun = System.monotonic_time(:millisecond) - deadline
 
     :telemetry.execute(
       [:urp, :connection, :drain],
       %{duration: System.convert_time_unit(overrun, :millisecond, :native)},
-      %{host: data.host, address: data.address, port: data.port, result: outcome}
+      %{
+        host: data.host,
+        address: data.address,
+        port: data.port,
+        result: if(fate == :keep, do: :ok, else: result)
+      }
     )
   end
 
@@ -336,9 +325,6 @@ defmodule URP.Connection do
     :ok
   end
 
-  # Once the socket has failed nothing more can be asked of soffice. Closing
-  # it makes what the job still tries on its way out fail at once, rather than
-  # wait out the silence again, and the first failure is the one reported.
   defp invoke(conn, oid, interface, function, args) do
     P.send_frame(conn.sock, P.request(function, interface, oid, conn.tid, args))
     await_reply(conn)
@@ -352,8 +338,6 @@ defmodule URP.Connection do
       reraise e, __STACKTRACE__
   end
 
-  # A reply is exactly the values its method returns: anything left over means
-  # the method's signature in `URP.UNO` is wrong.
   defp read(body, returns) when is_list(returns) do
     {values, <<>>} = Enum.map_reduce(returns, body, &decode_return/2)
     values
@@ -379,9 +363,6 @@ defmodule URP.Connection do
     update(&%{&1 | refs: Map.update(&1.refs, {oid, interface}, 1, fn n -> n + 1 end)})
   end
 
-  # soffice holds no object of ours, so after the handshake the only thing it
-  # can send besides a reply is `release`, for a reference of its own that it
-  # was handed back. That is one-way and needs no answer.
   defp await_reply(conn) do
     conn
     |> recv_messages()
@@ -402,9 +383,10 @@ defmodule URP.Connection do
     end
   end
 
+  defp max_frame_size(conn), do: max(32 * 1024 * 1024, conn.chunk_size + 1024)
+
   defp recv_messages(conn) do
-    max_size = max(32 * 1024 * 1024, conn.chunk_size + 1024)
-    {count, payload} = P.recv_block(conn.sock, conn.silence, max_size)
+    {count, payload} = P.recv_block(conn.sock, conn.silence, max_frame_size(conn))
     {messages, reader} = P.decode_block(payload, count, state().reader)
     update(&%{&1 | reader: reader})
     messages
@@ -417,9 +399,6 @@ defmodule URP.Connection do
 
   ## Handshake and bootstrap
 
-  # The context comes first: the service manager is asked for it, which is
-  # what teaches soffice that we know the context as an XComponentContext and
-  # lets us hand it back when creating the rest.
   defp bootstrap(conn, settings) do
     handshake(conn)
 
@@ -456,10 +435,8 @@ defmodule URP.Connection do
     conn
   end
 
-  # Both sides open by asking to change the protocol properties (function 4),
-  # each with a nonce, and the higher nonce wins. Ours is the lowest there is,
-  # so soffice wins, is told so, and commits its properties (function 5). The
-  # replies carry no thread id: soffice reads them as answering its last call.
+  # Both sides open with protocol-properties (function 4) and a nonce; our
+  # lowest possible nonce lets soffice win and commit its properties (function 5).
   defp handshake(conn) do
     {:request, 4} = recv_message(conn)
 
