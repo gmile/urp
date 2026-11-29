@@ -65,33 +65,21 @@ defmodule URP.Protocol do
   @spec reader() :: reader()
   def reader, do: %{types: %{}, oids: %{}}
 
-  ## Frames
+  ## Blocks
 
-  @spec send_frame(:gen_tcp.socket(), iodata()) :: :ok
-  def send_frame(sock, payload) do
-    case :gen_tcp.send(sock, [<<IO.iodata_length(payload)::32, 1::32>>, payload]) do
-      :ok -> :ok
-      {:error, reason} -> raise URP.Error, reason: reason
-    end
+  @spec encode_block(iodata(), pos_integer()) :: iodata()
+  def encode_block(payload, count \\ 1) when count >= 1 do
+    [<<IO.iodata_length(payload)::32, count::32>>, payload]
   end
 
-  @spec recv_block(:gen_tcp.socket(), timeout(), pos_integer()) :: {pos_integer(), binary()}
-  def recv_block(sock, timeout, max_size \\ @max_frame_size) do
-    case recv(sock, 8, timeout) do
-      <<size::32, count::32>> when size > 0 and size <= max_size and count >= 1 ->
-        {count, recv(sock, size, timeout)}
+  @spec decode_header(binary(), pos_integer()) :: {:ok, pos_integer(), pos_integer()} | :error
+  def decode_header(header, max_size \\ @max_frame_size)
 
-      header ->
-        raise "URP: unreadable block header #{inspect(header)}"
-    end
-  end
+  def decode_header(<<size::32, count::32>>, max_size)
+      when size > 0 and size <= max_size and count >= 1,
+      do: {:ok, size, count}
 
-  defp recv(sock, size, timeout) do
-    case :gen_tcp.recv(sock, size, timeout) do
-      {:ok, payload} -> payload
-      {:error, reason} -> raise URP.Error, reason: reason
-    end
-  end
+  def decode_header(_header, _max_size), do: :error
 
   ## Outgoing requests
 

@@ -1,7 +1,7 @@
 defmodule URP.ErrorTest do
   use ExUnit.Case, async: true
 
-  alias URP.Protocol, as: P
+  alias URP.Connection
 
   defp socket_pair do
     {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
@@ -18,20 +18,20 @@ defmodule URP.ErrorTest do
     {client, server}
   end
 
-  describe inspect(&P.recv_block/2) do
+  describe inspect(&Connection.recv_block/3) do
     test "returns the payload of a well-formed block" do
       {client, server} = socket_pair()
       payload = "a reply"
 
       :ok = :gen_tcp.send(server, [<<byte_size(payload)::32, 1::32>>, payload])
 
-      assert P.recv_block(client, 1_000) == {1, payload}
+      assert Connection.recv_block(client, 1_000) == {1, payload}
     end
 
     test "raises with reason :timeout when soffice stops answering" do
       {client, _server} = socket_pair()
 
-      error = assert_raise(URP.Error, fn -> P.recv_block(client, 10) end)
+      error = assert_raise(URP.Error, fn -> Connection.recv_block(client, 10) end)
 
       assert error.reason == :timeout
       assert Exception.message(error) == "soffice did not answer in time"
@@ -42,7 +42,7 @@ defmodule URP.ErrorTest do
       :gen_tcp.close(server)
 
       assert %URP.Error{reason: :closed} =
-               assert_raise(URP.Error, fn -> P.recv_block(client, 1_000) end)
+               assert_raise(URP.Error, fn -> Connection.recv_block(client, 1_000) end)
     end
 
     test "raises with reason :closed while reading the body of an announced frame" do
@@ -53,33 +53,35 @@ defmodule URP.ErrorTest do
       :gen_tcp.close(server)
 
       assert %URP.Error{reason: :closed} =
-               assert_raise(URP.Error, fn -> P.recv_block(client, 1_000) end)
+               assert_raise(URP.Error, fn -> Connection.recv_block(client, 1_000) end)
     end
 
-    test "raises when a block is empty or exceeds the maximum frame size" do
+    test "raises :protocol_error when a block is empty or exceeds the maximum frame size" do
       {client, server} = socket_pair()
       :ok = :gen_tcp.send(server, <<0::32, 1::32>>)
 
-      assert_raise RuntimeError, ~r/unreadable block header/, fn ->
-        P.recv_block(client, 1_000)
-      end
+      assert %URP.Error{reason: :protocol_error} =
+               assert_raise(URP.Error, ~r/unreadable URP block header/, fn ->
+                 Connection.recv_block(client, 1_000)
+               end)
 
       {client2, server2} = socket_pair()
       :ok = :gen_tcp.send(server2, <<1024::32, 1::32>>)
 
-      assert_raise RuntimeError, ~r/unreadable block header/, fn ->
-        P.recv_block(client2, 1_000, 64)
-      end
+      assert %URP.Error{reason: :protocol_error} =
+               assert_raise(URP.Error, ~r/unreadable URP block header/, fn ->
+                 Connection.recv_block(client2, 1_000, 64)
+               end)
     end
   end
 
-  describe inspect(&P.send_frame/2) do
+  describe inspect(&Connection.send_block/2) do
     test "raises when the socket is gone" do
       {client, server} = socket_pair()
       :gen_tcp.close(server)
       :gen_tcp.close(client)
 
-      error = assert_raise(URP.Error, fn -> P.send_frame(client, "a request") end)
+      error = assert_raise(URP.Error, fn -> Connection.send_block(client, "a request") end)
 
       assert is_atom(error.reason)
     end

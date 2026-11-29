@@ -266,13 +266,15 @@ defmodule URP.Connection do
     %{refs: refs, base_refs: base, failure: failure} = state()
 
     if is_nil(failure) do
-      for {{oid, interface}, count} <- refs,
-          extra = count - Map.get(base, {oid, interface}, 0),
-          extra > 0,
-          _ <- 1..extra do
-        P.send_frame(conn.sock, P.header(2, interface, oid, conn.tid))
-      end
+      frames =
+        for {{oid, interface}, count} <- refs,
+            extra = count - Map.get(base, {oid, interface}, 0),
+            extra > 0,
+            _ <- 1..extra do
+          P.header(2, interface, oid, conn.tid)
+        end
 
+      if frames != [], do: send_block(conn.sock, frames, length(frames))
       update(&%{&1 | refs: base})
     end
 
@@ -313,7 +315,7 @@ defmodule URP.Connection do
   end
 
   defp invoke(conn, oid, interface, function, args) do
-    P.send_frame(conn.sock, P.request(function, interface, oid, conn.tid, args))
+    send_block(conn.sock, P.request(function, interface, oid, conn.tid, args), 1)
     await_reply(conn)
   rescue
     e in URP.Error ->
@@ -372,8 +374,40 @@ defmodule URP.Connection do
 
   defp max_frame_size(conn), do: max(32 * 1024 * 1024, conn.chunk_size + 1024)
 
+  @doc false
+  @spec send_block(:gen_tcp.socket(), iodata(), pos_integer()) :: :ok
+  def send_block(sock, payload, count \\ 1) do
+    case :gen_tcp.send(sock, P.encode_block(payload, count)) do
+      :ok -> :ok
+      {:error, reason} -> raise URP.Error, reason: reason
+    end
+  end
+
+  @doc false
+  @spec recv_block(:gen_tcp.socket(), timeout(), pos_integer()) :: {pos_integer(), binary()}
+  def recv_block(sock, timeout, max_size \\ 32 * 1024 * 1024) do
+    header = recv_bytes(sock, 8, timeout)
+
+    case P.decode_header(header, max_size) do
+      {:ok, size, count} ->
+        {count, recv_bytes(sock, size, timeout)}
+
+      :error ->
+        raise URP.Error,
+          reason: :protocol_error,
+          message: "unreadable URP block header #{inspect(header)}"
+    end
+  end
+
+  defp recv_bytes(sock, size, timeout) do
+    case :gen_tcp.recv(sock, size, timeout) do
+      {:ok, payload} -> payload
+      {:error, reason} -> raise URP.Error, reason: reason
+    end
+  end
+
   defp recv_messages(conn) do
-    {count, payload} = P.recv_block(conn.sock, conn.silence, max_frame_size(conn))
+    {count, payload} = recv_block(conn.sock, conn.silence, max_frame_size(conn))
     {messages, reader} = P.decode_block(payload, count, state().reader)
     update(&%{&1 | reader: reader})
     messages
@@ -427,19 +461,23 @@ defmodule URP.Connection do
   defp handshake(conn) do
     {:request, 4} = recv_message(conn)
 
-    P.send_frame(conn.sock, [
-      P.header(
-        4,
-        "com.sun.star.bridge.XProtocolProperties",
-        "UrpProtocolProperties",
-        ".UrpProtocolPropertiesTid"
-      ),
-      <<-2_147_483_648::32-signed>>
-    ])
+    send_block(
+      conn.sock,
+      [
+        P.header(
+          4,
+          "com.sun.star.bridge.XProtocolProperties",
+          "UrpProtocolProperties",
+          ".UrpProtocolPropertiesTid"
+        ),
+        <<-2_147_483_648::32-signed>>
+      ],
+      1
+    )
 
     {:reply, <<0::32>>} = recv_message(conn)
-    P.send_frame(conn.sock, <<0x80, 1::32-signed>>)
+    send_block(conn.sock, <<0x80, 1::32-signed>>, 1)
     {:request, 5} = recv_message(conn)
-    P.send_frame(conn.sock, <<0x80>>)
+    send_block(conn.sock, <<0x80>>, 1)
   end
 end
