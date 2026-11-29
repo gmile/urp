@@ -22,7 +22,7 @@ defmodule URP.Queue do
 
   @doc "Tell `queue` that the calling connection dropped and is no longer busy."
   @spec release(GenServer.server()) :: :ok
-  def release(queue), do: GenServer.cast(queue, {:release, self()})
+  def release(queue), do: GenServer.call(queue, {:release, self()})
 
   @doc "Release the calling connection and put an unstarted job back at the front of `queue`."
   @spec requeue(GenServer.server(), GenServer.from(), job()) :: :ok
@@ -48,16 +48,17 @@ defmodule URP.Queue do
     {:noreply, dispatch(%{state | jobs: :queue.in({from, job}, state.jobs)})}
   end
 
+  def handle_call({:release, pid}, _from, state) do
+    ready = Enum.reject(state.ready, &match?({^pid, _}, &1))
+    {:reply, :ok, %{state | ready: ready} |> release_held(pid) |> dispatch()}
+  end
+
   @impl GenServer
   def handle_cast({:ready, soffice_id, pid}, state) do
     state = release_held(state, pid)
     monitors = Map.put_new_lazy(state.monitors, pid, fn -> Process.monitor(pid) end)
     ready = Enum.reject(state.ready, &match?({^pid, _}, &1)) ++ [{pid, soffice_id}]
     {:noreply, dispatch(%{state | ready: ready, monitors: monitors})}
-  end
-
-  def handle_cast({:release, pid}, state) do
-    {:noreply, state |> release_held(pid) |> dispatch()}
   end
 
   def handle_cast({:requeue, pid, from, job}, state) do

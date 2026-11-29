@@ -1,6 +1,8 @@
 defmodule URP.PoolReconnectTest do
   use ExUnit.Case, async: false
 
+  import ExUnit.CaptureLog
+
   @moduletag timeout: 30_000
 
   @handler_id "pool-reconnect-test-handler"
@@ -27,92 +29,92 @@ defmodule URP.PoolReconnectTest do
     port
   end
 
-  test "pool retries forever until soffice comes back" do
+  test "backoff grows exponentially and caps at backoff_max" do
     port = unused_port!()
+    pool_name = :"backoff_cap_test_#{System.unique_integer([:positive])}"
 
-    pool =
-      start_supervised!(
-        {URP.Pool,
-         name: :"reconnect_test_#{System.unique_integer([:positive])}",
-         host: "localhost",
-         port: port,
-         pool_size: 1,
-         backoff_initial: 10,
-         backoff_max: 100}
-      )
+    log =
+      capture_log(fn ->
+        pool =
+          start_supervised!(
+            Supervisor.child_spec(
+              {URP.Pool,
+               name: pool_name,
+               host: "127.0.0.1",
+               port: port,
+               pool_size: 1,
+               backoff_initial: 10,
+               backoff_max: 30},
+              id: pool_name
+            )
+          )
 
-    assert_receive {:telemetry_event, [:urp, :connection, :retry], %{attempt: 1, delay: _}, _},
-                   5_000
+        for {attempt, delay} <- [{1, 10}, {2, 20}, {3, 30}, {4, 30}] do
+          assert_receive {:telemetry_event, [:urp, :connection, :retry],
+                          %{attempt: ^attempt, delay: ^delay}, %{port: ^port}},
+                         5_000
+        end
 
-    assert_receive {:telemetry_event, [:urp, :connection, :retry], %{attempt: 2, delay: _}, _},
-                   5_000
+        assert Process.alive?(pool)
+        stop_supervised!(pool_name)
+      end)
 
-    assert Process.alive?(pool)
-  end
-
-  test "backoff is capped at backoff_max" do
-    port = unused_port!()
-
-    _pool =
-      start_supervised!(
-        {URP.Pool,
-         name: :"backoff_cap_test_#{System.unique_integer([:positive])}",
-         host: "localhost",
-         port: port,
-         pool_size: 1,
-         backoff_initial: 10,
-         backoff_max: 30}
-      )
-
-    assert_receive {:telemetry_event, [:urp, :connection, :retry], %{attempt: 1, delay: 10}, _},
-                   5_000
-
-    assert_receive {:telemetry_event, [:urp, :connection, :retry], %{attempt: 2, delay: 20}, _},
-                   5_000
-
-    assert_receive {:telemetry_event, [:urp, :connection, :retry], %{attempt: 3, delay: 30}, _},
-                   5_000
+    assert log =~ "URP connection failed (attempt 1, retry in 10ms)"
+    assert log =~ "URP connection failed (attempt 2, retry in 20ms)"
+    assert log =~ "URP connection failed (attempt 3, retry in 30ms)"
+    assert log =~ "URP connection failed (attempt 4, retry in 30ms)"
   end
 
   test "a pool spreads its workers over every address the host resolves to" do
     lookup = :inet_db.res_option(:lookup)
     :inet_db.set_lookup([:file | lookup])
-    :inet_db.add_host({127, 0, 0, 1}, [~c"soffice-pair"])
-    :inet_db.add_host({127, 0, 0, 2}, [~c"soffice-pair"])
+    name = "soffice-pair-#{System.unique_integer([:positive])}"
+    :inet_db.add_host({127, 0, 0, 101}, [String.to_charlist(name)])
+    :inet_db.add_host({127, 0, 0, 102}, [String.to_charlist(name)])
 
     on_exit(fn ->
-      :inet_db.del_host({127, 0, 0, 1})
-      :inet_db.del_host({127, 0, 0, 2})
+      :inet_db.del_host({127, 0, 0, 101})
+      :inet_db.del_host({127, 0, 0, 102})
       :inet_db.set_lookup(lookup)
     end)
 
     port = unused_port!()
+    pool_name = :"spread_test_#{System.unique_integer([:positive])}"
 
-    start_supervised!(
-      {URP.Pool,
-       name: :"spread_test_#{System.unique_integer([:positive])}",
-       host: "soffice-pair",
-       port: port,
-       pool_size: 2,
-       connect_timeout: 300,
-       backoff_initial: 10,
-       backoff_max: 100}
-    )
+    log =
+      capture_log(fn ->
+        start_supervised!(
+          Supervisor.child_spec(
+            {URP.Pool,
+             name: pool_name,
+             host: name,
+             port: port,
+             pool_size: 2,
+             connect_timeout: 100,
+             backoff_initial: 10,
+             backoff_max: 100},
+            id: pool_name
+          )
+        )
 
-    assert_receive {:telemetry_event, [:urp, :connection, :retry], %{attempt: 1},
-                    %{address: first}},
-                   5_000
+        assert_receive {:telemetry_event, [:urp, :connection, :retry], %{attempt: 1},
+                        %{port: ^port, address: first}},
+                       5_000
 
-    assert_receive {:telemetry_event, [:urp, :connection, :retry], %{attempt: 1},
-                    %{address: second}},
-                   5_000
+        assert_receive {:telemetry_event, [:urp, :connection, :retry], %{attempt: 1},
+                        %{port: ^port, address: second}},
+                       5_000
 
-    assert Enum.sort([first, second]) == ["127.0.0.1", "127.0.0.2"]
+        assert Enum.sort([first, second]) == ["127.0.0.101", "127.0.0.102"]
+        stop_supervised!(pool_name)
+      end)
+
+    assert log =~ "URP connection failed (attempt 1, retry in 10ms)"
   end
 
   test "a job nobody takes in time is an error, and the span still closes" do
     port = unused_port!()
-    pool_name = :timeout_test
+    pool_name = :"timeout_test_#{System.unique_integer([:positive])}"
     handler_id = "#{@handler_id}-call-span"
 
     :telemetry.attach_many(
@@ -124,27 +126,39 @@ defmodule URP.PoolReconnectTest do
 
     on_exit(fn -> :telemetry.detach(handler_id) end)
 
-    start_supervised!(
-      {URP.Pool,
-       name: pool_name,
-       host: "localhost",
-       port: port,
-       pool_size: 1,
-       backoff_initial: 10,
-       backoff_max: 30}
-    )
+    log =
+      capture_log(fn ->
+        start_supervised!(
+          Supervisor.child_spec(
+            {URP.Pool,
+             name: pool_name,
+             host: "127.0.0.1",
+             port: port,
+             pool_size: 1,
+             backoff_initial: 10,
+             backoff_max: 30},
+            id: pool_name
+          )
+        )
 
-    assert {:error, %URP.Error{reason: :timeout}} =
-             URP.Pool.run(pool_name, :version, [timeout: 20], &URP.Bridge.version/1)
+        assert {:error, %URP.Error{reason: :timeout}} =
+                 URP.Pool.run(pool_name, :version, [timeout: 20], &URP.Bridge.version/1)
 
-    assert_receive {:telemetry_event, [:urp, :call, :start], %{system_time: system_time},
-                    metadata}
+        assert_receive {:telemetry_event, [:urp, :call, :start], %{system_time: system_time},
+                        metadata}
 
-    assert is_integer(system_time)
-    assert metadata.operation == :version
+        assert is_integer(system_time)
+        assert metadata.operation == :version
 
-    assert_receive {:telemetry_event, [:urp, :call, :stop], %{duration: duration}, metadata}
-    assert duration > 0
-    assert metadata.result == :error
+        assert_receive {:telemetry_event, [:urp, :call, :stop], measurements, metadata}
+        assert measurements.duration > 0
+        refute Map.has_key?(measurements, :queue_time)
+        refute Map.has_key?(measurements, :service_time)
+        assert metadata.result == :error
+
+        stop_supervised!(pool_name)
+      end)
+
+    assert log =~ "URP connection failed (attempt 1, retry in 10ms)"
   end
 end

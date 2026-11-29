@@ -56,12 +56,11 @@ defmodule URP.LeaseTest do
     end
 
     test "serializes a shared soffice across nodes while running distinct ones in parallel" do
+      p1 = FakeSoffice.start(List.duplicate(:gate, 3), oid: "c1", notify: self())
+      p2 = FakeSoffice.start(List.duplicate(:gate, 2), oid: "c2", notify: self())
       {_p1, n1} = start_peer(:a)
       {_p2, n2} = start_peer(:b)
       assert :erpc.call(n1, Node, :connect, [n2]) == true
-
-      p1 = FakeSoffice.start(List.duplicate({:after, 60}, 6), oid: "c1", notify: self())
-      p2 = FakeSoffice.start(List.duplicate({:after, 60}, 4), oid: "c2", notify: self())
 
       for n <- [n1, n2] do
         :erpc.call(n, Application, :put_env, [
@@ -78,8 +77,24 @@ defmodule URP.LeaseTest do
         for {n, pool} <- [{n1, :p1}, {n2, :p1}, {n1, :p1}, {n2, :p2}, {n1, :p2}],
             do: Task.async(fn -> :erpc.call(n, URP, :filters, [[pool: pool]]) end)
 
+      # Both soffices run in parallel while neither accepts a concurrent second call.
+      assert_receive {:gated, "c1", h1}, 5_000
+      assert_receive {:gated, "c2", h2}, 5_000
+      refute_receive {:gated, _, _}, 50
+
+      send(h2, :reply)
+      assert_receive {:gated, "c2", h2_next}, 5_000
+      send(h2_next, :reply)
+
+      Enum.reduce(1..2, h1, fn _, prev ->
+        send(prev, :reply)
+        assert_receive {:gated, "c1", next}, 5_000
+        refute_receive {:gated, "c1", _}, 10
+        next
+      end)
+      |> send(:reply)
+
       assert Enum.all?(Task.await_many(tasks, 10_000), &(&1 == {:ok, ["a", "b"]}))
-      assert {%{"c1" => 1, "c2" => 1}, 2} = FakeSoffice.peak_concurrency(5)
     end
 
     test "releases on node down and syncs in-flight leases when a new node joins" do
