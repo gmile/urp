@@ -80,14 +80,17 @@ defmodule URP.LeaseTest do
       assert :erpc.call(n1, Node, :connect, [n2]) == true
 
       for n <- [n1, n2] do
-        :erpc.call(n, Application, :put_env, [
-          :urp,
-          :pools,
-          [
-            p1: [host: "127.0.0.1", port: p1, pool_size: 2, backoff_initial: 10],
-            p2: [host: "127.0.0.1", port: p2, pool_size: 1, backoff_initial: 10]
-          ]
-        ])
+        {:ok, _} =
+          :erpc.call(n, Supervisor, :start_child, [
+            URP.Supervisor,
+            {URP, name: :p1, host: "127.0.0.1", port: p1, pool_size: 2, backoff_initial: 10}
+          ])
+
+        {:ok, _} =
+          :erpc.call(n, Supervisor, :start_child, [
+            URP.Supervisor,
+            {URP, name: :p2, host: "127.0.0.1", port: p2, pool_size: 1, backoff_initial: 10}
+          ])
       end
 
       tasks =
@@ -142,11 +145,11 @@ defmodule URP.LeaseTest do
       assert :erpc.call(n1, Node, :connect, [n2]) == true
 
       for n <- [n1, n2] do
-        :erpc.call(n, Application, :put_env, [
-          :urp,
-          :pools,
-          [fair: [host: "127.0.0.1", port: port, pool_size: 1, backoff_initial: 10]]
-        ])
+        {:ok, _} =
+          :erpc.call(n, Supervisor, :start_child, [
+            URP.Supervisor,
+            {URP, name: :fair, host: "127.0.0.1", port: port, pool_size: 1, backoff_initial: 10}
+          ])
       end
 
       # Warm up both nodes so connections are ready on the same soffice.
@@ -167,10 +170,7 @@ defmodule URP.LeaseTest do
       # Wait until n1 holds the lease with 3 jobs queued behind it, then queue n2
       # and wait until n2 is watching the sid in :pg before releasing n1's first job.
       assert_receive {:gated, "fair-sid", h1}, 5_000
-
-      assert eventually(fn ->
-               :queue.len(:erpc.call(n1, :sys, :get_state, [:"URP.Pool.fair"]).jobs) == 3
-             end)
+      assert eventually(fn -> :queue.len(:erpc.call(n1, :sys, :get_state, [:fair]).jobs) == 3 end)
 
       n2_task =
         Task.async(fn ->
@@ -180,10 +180,7 @@ defmodule URP.LeaseTest do
         end)
 
       assert eventually(fn ->
-               is_map_key(
-                 :erpc.call(n2, :sys, :get_state, [:"URP.Pool.fair"]).waiting_sids,
-                 "fair-sid"
-               )
+               is_map_key(:erpc.call(n2, :sys, :get_state, [:fair]).waiting_sids, "fair-sid")
              end)
 
       Enum.reduce(1..4, h1, fn _, prev ->

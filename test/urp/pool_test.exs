@@ -18,17 +18,9 @@ defmodule URP.PoolTest do
   end
 
   test "validates pool options on start" do
-    assert_raise NimbleOptions.ValidationError, fn ->
-      Pool.start_link(name: :bad, pool_size: 0)
-    end
-
-    assert_raise NimbleOptions.ValidationError, fn ->
-      Pool.start_link(name: :bad, unknown: true)
-    end
-
-    assert_raise NimbleOptions.ValidationError, fn ->
-      Pool.start_link(name: :bad, port: "2002")
-    end
+    assert_raise NimbleOptions.ValidationError, fn -> URP.start_link(pool_size: 0) end
+    assert_raise NimbleOptions.ValidationError, fn -> URP.start_link(unknown: true) end
+    assert_raise NimbleOptions.ValidationError, fn -> URP.start_link(port: "2002") end
   end
 
   test "a job goes to a connection that is ready, which answers its caller", %{pool: pool} do

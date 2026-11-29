@@ -1,7 +1,7 @@
 defmodule URP.ConnectionTest do
   use ExUnit.Case, async: false
 
-  alias URP.{Bridge, Connection, Pool}
+  alias URP.Connection
   alias URP.Protocol, as: P
 
   # A soffice that speaks just enough URP to connect to and ask for its
@@ -112,16 +112,13 @@ defmodule URP.ConnectionTest do
     {port, opts} = Keyword.pop_lazy(opts, :port, fn -> FakeSoffice.start(script) end)
 
     start_supervised!(
-      Supervisor.child_spec(
-        {Pool, [name: name, host: "127.0.0.1", port: port, backoff_initial: 10] ++ opts},
-        id: name
-      )
+      {URP, [name: name, host: "127.0.0.1", port: port, backoff_initial: 10] ++ opts}
     )
 
     name
   end
 
-  defp filters(pool, opts \\ []), do: Pool.run(pool, :filters, opts, &Bridge.filters/1)
+  defp filters(pool, opts \\ []), do: URP.filters([pool: pool] ++ opts)
 
   defp wait_until(pred, deadline \\ System.monotonic_time(:millisecond) + 2_000) do
     cond do
