@@ -43,8 +43,8 @@ defmodule URP do
 
   Every failure returns `{:error, %URP.Error{reason: reason, message: message}}`.
   `:uno` and `:io` mean this one job failed (the next call may well succeed);
-  `:timeout`, `:closed`, `:unavailable`, `:protocol_error` or a POSIX atom mean
-  there was no answer to be had.
+  `:timeout`, `:closed`, `:unavailable`, `:overloaded`, `:protocol_error` or a
+  POSIX atom mean there was no answer to be had.
 
       case URP.convert(path, filter: "writer_pdf_Export", output: pdf) do
         {:ok, ^pdf} -> :converted

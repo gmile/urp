@@ -17,6 +17,11 @@ defmodule URP.Pool do
              host: [type: :string, default: "localhost", doc: "Hostname or IP of `soffice`."],
              port: [type: :pos_integer, default: 2002, doc: "TCP port of `soffice`."],
              pool_size: [type: :pos_integer, default: 1, doc: "Connections in the pool."],
+             max_queue_size: [
+               type: {:or, [{:in, [:infinity]}, :non_neg_integer]},
+               default: :infinity,
+               doc: "Maximum waiting callers queued before rejecting new ones with `:overloaded`."
+             ],
              chunk_size: [type: :pos_integer, default: 1024 * 1024, doc: "Bytes read per chunk."],
              connect_timeout: [type: :timeout, default: 5_000, doc: "Connect + handshake ms."],
              send_timeout: [type: :timeout, default: 120_000, doc: "TCP send timeout (ms)."],
@@ -39,9 +44,14 @@ defmodule URP.Pool do
     opts = NimbleOptions.validate!(opts, @options)
     {name, opts} = Keyword.pop!(opts, :name)
     {size, opts} = Keyword.pop!(opts, :pool_size)
+    {max_queue_size, opts} = Keyword.pop!(opts, :max_queue_size)
 
     children = [
-      %{id: :queue, start: {GenServer, :start_link, [__MODULE__, nil, [name: name]]}}
+      %{
+        id: :queue,
+        start:
+          {GenServer, :start_link, [__MODULE__, [max_queue_size: max_queue_size], [name: name]]}
+      }
       | for index <- 0..(size - 1)//1 do
           Supervisor.child_spec({Connection, [pool: name, index: index] ++ opts}, id: index)
         end
@@ -63,9 +73,14 @@ defmodule URP.Pool do
 
       {result, measurements} =
         try do
-          {result, started} = GenServer.call(pool, {:run, job}, timeout)
-          finished = System.monotonic_time()
-          {result, %{queue_time: started - requested, service_time: finished - started}}
+          case GenServer.call(pool, {:run, job}, timeout) do
+            {:rejected, error} ->
+              {{:error, error}, %{}}
+
+            {result, started} ->
+              finished = System.monotonic_time()
+              {result, %{queue_time: started - requested, service_time: finished - started}}
+          end
         catch
           :exit, {:timeout, _} -> {{:error, URP.Error.exception(reason: :timeout)}, %{}}
           :exit, _ -> {{:error, URP.Error.exception(reason: :unavailable)}, %{}}
@@ -100,7 +115,9 @@ defmodule URP.Pool do
   ## Queue callbacks
 
   @impl GenServer
-  def init(nil) do
+  def init(opts) do
+    opts = opts || []
+
     {:ok,
      %{
        jobs: :queue.new(),
@@ -110,13 +127,23 @@ defmodule URP.Pool do
        watching: %{},
        waiting_sids: %{},
        yielded: %{},
-       retrying: false
+       retrying: false,
+       max_queue_size: Keyword.get(opts, :max_queue_size, :infinity)
      }}
   end
 
   @impl GenServer
   def handle_call({:run, job}, from, state) do
-    {:noreply, dispatch(%{state | jobs: :queue.in({from, job}, state.jobs)})}
+    state = dispatch(%{state | jobs: :queue.in({from, job}, state.jobs)})
+
+    if state.max_queue_size != :infinity and :queue.len(state.jobs) > state.max_queue_size do
+      {{:value, {^from, ^job}}, jobs} = :queue.out_r(state.jobs)
+      state = %{state | jobs: jobs}
+      state = if :queue.is_empty(jobs), do: sync_watches(state, [], nil), else: state
+      {:reply, {:rejected, URP.Error.exception(reason: :overloaded)}, state}
+    else
+      {:noreply, state}
+    end
   end
 
   def handle_call({:release, pid}, _from, state) do

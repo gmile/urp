@@ -4,9 +4,13 @@ defmodule URP.PoolTest do
   alias URP.Pool
 
   setup do
+    %{pool: start_queue()}
+  end
+
+  defp start_queue(opts \\ []) do
     name = :"pool_queue_test_#{System.unique_integer([:positive])}"
-    start_supervised!(%{id: name, start: {GenServer, :start_link, [Pool, nil, [name: name]]}})
-    %{pool: name}
+    start_supervised!(%{id: name, start: {GenServer, :start_link, [Pool, opts, [name: name]]}})
+    name
   end
 
   defp job(deadline \\ :infinity), do: %{fun: &Function.identity/1, deadline: deadline, opts: []}
@@ -19,6 +23,7 @@ defmodule URP.PoolTest do
 
   test "validates pool options on start" do
     assert_raise NimbleOptions.ValidationError, fn -> URP.start_link(pool_size: 0) end
+    assert_raise NimbleOptions.ValidationError, fn -> URP.start_link(max_queue_size: -1) end
     assert_raise NimbleOptions.ValidationError, fn -> URP.start_link(unknown: true) end
     assert_raise NimbleOptions.ValidationError, fn -> URP.start_link(port: "2002") end
   end
@@ -164,5 +169,37 @@ defmodule URP.PoolTest do
 
     %{jobs: jobs} = :sys.get_state(pool)
     assert Enum.map(:queue.to_list(jobs), fn {_from, j} -> j.n end) == [:live, :live_tail]
+  end
+
+  test "rejects callers with :overloaded once max_queue_size is reached" do
+    name = start_queue(max_queue_size: 1)
+
+    {dead, mon} = spawn_monitor(fn -> receive do: (:never -> :ok) end)
+    enqueue(name, Map.put(job(), :n, :first), dead)
+    :sys.get_state(name)
+
+    assert {:error, %URP.Error{reason: :overloaded}} =
+             Pool.run(name, :version, [], &Function.identity/1)
+
+    # Once the queued caller dies, the slot opens up again.
+    Process.exit(dead, :kill)
+    assert_receive {:DOWN, ^mon, :process, ^dead, :killed}
+
+    enqueue(name, Map.put(job(), :n, :second))
+    Pool.ready(name)
+    assert_receive {:job, _from, %{n: :second}}
+  end
+
+  test "max_queue_size: 0 dispatches immediately when a connection is ready and rejects otherwise" do
+    name = start_queue(max_queue_size: 0)
+
+    assert {:error, %URP.Error{reason: :overloaded}} =
+             Pool.run(name, :version, [], &Function.identity/1)
+
+    Pool.ready(name)
+    ref = enqueue(name, job())
+    assert_receive {:job, from, _job}
+    GenServer.reply(from, :done)
+    assert_receive {^ref, :done}
   end
 end
