@@ -257,7 +257,8 @@ defmodule URP.Connection do
       reader: P.reader(),
       queried: MapSet.new(),
       bootstrapped: MapSet.new(),
-      failure: nil
+      failure: nil,
+      dirty: false
     })
 
     socket_opts = [
@@ -303,7 +304,7 @@ defmodule URP.Connection do
     {:keep, {:ok, fun.()}}
   rescue
     e in URP.Error ->
-      if e.reason in [:uno, :io],
+      if e.reason in [:uno, :io] and not state().dirty,
         do: {:keep, {:error, e}},
         else: {:drop, {:error, state().failure || e}}
   catch
@@ -361,34 +362,57 @@ defmodule URP.Connection do
   # A reply is exactly the values its method returns: anything left over means
   # the method's signature in `URP.UNO` is wrong.
   defp read(body, returns) when is_list(returns) do
-    {values, <<>>} =
-      Enum.map_reduce(returns, body, fn type, rest ->
-        {value, rest, reader} = P.decode(type, rest, state().reader)
-        update(&%{&1 | reader: reader})
-        {value, rest}
-      end)
-
+    {values, <<>>} = Enum.map_reduce(returns, body, &decode_return/2)
     values
   end
 
   defp read(body, returns), do: body |> read([returns]) |> hd()
 
+  defp decode_return(:any, rest) do
+    {value, _interface, rest, reader} = P.decode_any(rest, state().reader)
+    update(&%{&1 | reader: reader})
+    {value, rest}
+  end
+
+  defp decode_return(type, rest) do
+    {value, rest, reader} = P.decode(type, rest, state().reader)
+    update(&%{&1 | reader: reader})
+    {value, rest}
+  end
+
   # soffice holds no object of ours, so after the handshake the only thing it
   # can send besides a reply is `release`, for a reference of its own that it
   # was handed back. That is one-way and needs no answer.
   defp await_reply(conn) do
-    case recv_message(conn) do
-      {:reply, body} -> body
-      {:exception, message} -> raise URP.Error, reason: :uno, message: message
-      {:request, 2} -> await_reply(conn)
+    conn
+    |> recv_messages()
+    |> Enum.drop_while(&match?({:request, 2}, &1))
+    |> case do
+      [{:reply, body}] ->
+        body
+
+      [{:exception, message}] ->
+        raise URP.Error, reason: :uno, message: message
+
+      [{:dirty_exception, message}] ->
+        update(&%{&1 | dirty: true})
+        raise URP.Error, reason: :uno, message: message
+
+      [] ->
+        await_reply(conn)
     end
   end
 
-  defp recv_message(conn) do
-    {message, reader} =
-      conn.sock |> P.recv_frame(conn.silence) |> P.decode_message(state().reader)
-
+  defp recv_messages(conn) do
+    max_size = max(32 * 1024 * 1024, conn.chunk_size + 1024)
+    {count, payload} = P.recv_block(conn.sock, conn.silence, max_size)
+    {messages, reader} = P.decode_block(payload, count, state().reader)
     update(&%{&1 | reader: reader})
+    messages
+  end
+
+  defp recv_message(conn) do
+    [message] = recv_messages(conn)
     message
   end
 

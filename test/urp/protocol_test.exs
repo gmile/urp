@@ -86,41 +86,75 @@ defmodule URP.ProtocolTest do
     end
 
     test "remembers the object an exception names as its context" do
+      reader = %{@reader | types: %{0 => "com.sun.star.io.IOException"}}
+
       frame =
         <<0x80 ||| 0x20, 19, 0::16>> <> P.enc_str("denied") <> P.enc_str("object-9") <> <<3::16>>
 
       assert {{:exception, "denied"}, %{oids: %{3 => "object-9"}}} =
-               P.decode_message(frame, @reader)
+               P.decode_message(frame, reader)
+    end
+
+    test "flags derived exceptions with unread trailing fields as dirty" do
+      frame =
+        <<0x80 ||| 0x20, 19 ||| 0x80, 0::16>> <>
+          P.enc_str("com.sun.star.lang.WrappedTargetException") <>
+          P.enc_str("wrapped") <> @null <> <<12, 5, "extra">>
+
+      assert {{:dirty_exception, "wrapped"}, _reader} = P.decode_message(frame, @reader)
+    end
+
+    test "decodes multi-message blocks prefixed with release requests" do
+      release = <<0xC0, 2>>
+      reply = <<0x80, 12, 2, "ok">>
+
+      assert {[{:request, 2}, {:reply, <<12, 2, "ok">>}], _reader} =
+               P.decode_block(release <> reply, 2, @reader)
+    end
+
+    test "raises on an unseeded type or oid cache slot" do
+      assert_raise KeyError, fn ->
+        P.decode({:interface, @interface}, <<0, 7::16>>, @reader)
+      end
+
+      assert_raise KeyError, fn ->
+        P.decode_any(<<22, 4::16>> <> @null, @reader)
+      end
     end
   end
 
-  describe "decode/3" do
+  describe "decode_any/2" do
     test "reads a string out of an any" do
-      assert {"25.8.1.1", <<>>, _reader} =
-               P.decode(:any, <<12>> <> P.enc_str("25.8.1.1"), @reader)
+      assert {"25.8.1.1", nil, <<>>, _reader} =
+               P.decode_any(<<12>> <> P.enc_str("25.8.1.1"), @reader)
     end
 
     test "reads a void any as nil" do
-      assert {nil, <<>>, _reader} = P.decode(:any, <<0>>, @reader)
+      assert {nil, nil, <<>>, _reader} = P.decode_any(<<0>>, @reader)
     end
 
     test "reads an object reference out of an any, learning its type" do
       binary =
         <<22 ||| 0x80, 4::16>> <> P.enc_str(@interface) <> P.enc_str("object-1") <> <<0xFFFF::16>>
 
-      assert {"object-1", <<>>, %{types: %{4 => @interface}}} = P.decode(:any, binary, @reader)
+      assert {"object-1", @interface, <<>>, %{types: %{4 => @interface}}} =
+               P.decode_any(binary, @reader)
     end
+  end
 
+  describe "decode/3" do
     test "remembers an object reference and resolves it from its cache slot" do
       {oid, <<>>, reader} =
-        P.decode({:interface, nil}, P.enc_str("document-1") <> <<7::16>>, @reader)
+        P.decode({:interface, @interface}, P.enc_str("document-1") <> <<7::16>>, @reader)
 
       assert oid == "document-1"
-      assert {"document-1", <<>>, _reader} = P.decode({:interface, nil}, <<0, 7::16>>, reader)
+
+      assert {"document-1", <<>>, _reader} =
+               P.decode({:interface, @interface}, <<0, 7::16>>, reader)
     end
 
     test "reads a null object reference as nil" do
-      assert {nil, <<>>, _reader} = P.decode({:interface, nil}, <<0, 0xFFFF::16>>, @reader)
+      assert {nil, <<>>, _reader} = P.decode({:interface, @interface}, <<0, 0xFFFF::16>>, @reader)
     end
 
     test "reads a sequence of strings" do
@@ -155,6 +189,9 @@ defmodule URP.ProtocolTest do
       assert encoded ==
                <<20 ||| 0x80, 0xFFFF::16>> <>
                  P.enc_str("[]com.sun.star.beans.PropertyValue") <> <<0>>
+
+      assert IO.iodata_to_binary(P.encode(:any, {{:sequence, :bytes}, []})) ==
+               <<20 ||| 0x80, 0xFFFF::16>> <> P.enc_str("[][]byte") <> <<0>>
     end
 
     test "writes a struct as its members in order" do
