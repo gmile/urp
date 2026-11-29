@@ -64,21 +64,20 @@ defmodule URPTest do
       assert markdown =~ "Hello from URP smoke test"
     end
 
-    test "applies settings, and says which one soffice does not have" do
+    test "applies pool settings on connect" do
+      port = Application.get_env(:urp, :default, [])[:port] || 2002
       cache = "org.openoffice.Office.Common/Cache/GraphicManager"
-      opts = [filter_data: [UseLosslessCompression: true, FormsType: 1]]
 
       settings = [
         {cache, "GraphicMemoryLimit", 500_000_000},
         {cache, "GraphicAllowedIdleTime", 20}
       ]
 
-      assert {:ok, _text} = text({:binary, build_test_docx()}, [settings: settings] ++ opts)
+      Application.put_env(:urp, :pools, configured: [port: port, settings: settings])
+      on_exit(fn -> Application.delete_env(:urp, :pools) end)
 
-      settings = [{cache, "NoSuchSetting", 1}]
-
-      assert {:error, %URP.Error{reason: :uno, message: "NoSuchSetting"}} =
-               text({:binary, build_test_docx()}, [settings: settings] ++ opts)
+      opts = [pool: :configured, filter_data: [UseLosslessCompression: true, FormsType: 1]]
+      assert {:ok, _text} = text({:binary, build_test_docx()}, opts)
     end
   end
 

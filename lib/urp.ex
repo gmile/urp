@@ -110,19 +110,6 @@ defmodule URP do
                        (e.g. `[UseLosslessCompression: true, ExportFormFields: false]`).
                        """
                      ],
-                     settings: [
-                       type: {:list, {:tuple, [:string, :string, @scalar]}},
-                       type_doc: "list of `t:setting/0`",
-                       default: [],
-                       doc: """
-                       `{path, property, value}` triplets to set on soffice before the conversion \
-                       via `ConfigurationUpdateAccess`, for tuning cache limits, graphic memory and \
-                       the like. They change the soffice process-wide profile and outlast the \
-                       conversion; do not vary them concurrently on a shared soffice. See the \
-                       [officecfg schema](https://github.com/LibreOffice/core/tree/master/officecfg/registry/schema/org/openoffice/Office) \
-                       for what can be set.
-                       """
-                     ],
                      output: [
                        type: {:or, [{:in, [:binary]}, :string]},
                        type_doc: "`t:output/0`",
@@ -165,15 +152,6 @@ defmodule URP do
 
       {:ok, pdf_bytes} =
         URP.convert({:binary, docx_bytes}, filter: "writer_pdf_Export")
-
-  With soffice settings (e.g. raise graphic memory cache for image-heavy docs):
-
-      {:ok, pdf} = URP.convert("charts.pptx",
-        filter: "impress_pdf_Export",
-        settings: [
-          {"org.openoffice.Office.Common/Cache/GraphicManager", "GraphicMemoryLimit", 500_000_000}
-        ]
-      )
 
   Options are checked before anything is sent:
 

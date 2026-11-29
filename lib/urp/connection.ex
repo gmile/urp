@@ -59,7 +59,8 @@ defmodule URP.Connection do
     drain_timeout: 300_000,
     chunk_size: 1024 * 1024,
     backoff_initial: 500,
-    backoff_max: 5_000
+    backoff_max: 5_000,
+    settings: []
   ]
 
   # How long a job in hand gets to finish when the pool shuts down.
@@ -282,7 +283,7 @@ defmodule URP.Connection do
           chunk_size: data.chunk_size
         }
 
-        case attempt(fn -> bootstrap(conn) end) do
+        case attempt(fn -> bootstrap(conn, data.settings) end) do
           {:keep, {:ok, conn}} ->
             {:ok, conn}
 
@@ -421,7 +422,7 @@ defmodule URP.Connection do
   # The context comes first: the service manager is asked for it, which is
   # what teaches soffice that we know the context as an XComponentContext and
   # lets us hand it back when creating the rest.
-  defp bootstrap(conn) do
+  defp bootstrap(conn, settings) do
     handshake(conn)
 
     context =
@@ -436,6 +437,7 @@ defmodule URP.Connection do
     # about its own objects is forgotten when it ends.
     query_interface(conn, conn.desktop, "com.sun.star.frame.XComponentLoader")
     update(&%{&1 | bootstrapped: &1.queried})
+    if settings != [], do: URP.Bridge.apply_settings(conn, settings)
     conn
   end
 
