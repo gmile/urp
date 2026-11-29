@@ -428,14 +428,31 @@ defmodule URP.Connection do
     context =
       conn |> invoke("StarOffice.ComponentContext", @interface, 0, type: @interface) |> read(:any)
 
-    conn = %{conn | context: context}
-    conn = %{conn | service_manager: URP.UNO.call(conn, context, :get_service_manager)}
-    conn = %{conn | desktop: URP.UNO.create_instance(conn, "com.sun.star.frame.Desktop")}
+    service_manager =
+      call(
+        conn,
+        context,
+        "com.sun.star.uno.XComponentContext",
+        4,
+        [],
+        {:interface, "com.sun.star.lang.XMultiComponentFactory"}
+      )
 
-    # The desktop lives as long as the connection, so it is asked once here
-    # for the interface every conversion calls it through. What a job learns
-    # about its own objects is forgotten when it ends.
-    query_interface(conn, conn.desktop, "com.sun.star.frame.XComponentLoader")
+    desktop =
+      call(
+        conn,
+        service_manager,
+        "com.sun.star.lang.XMultiComponentFactory",
+        3,
+        [
+          {:string, "com.sun.star.frame.Desktop"},
+          {{:interface, "com.sun.star.uno.XComponentContext"}, context}
+        ],
+        {:interface, @interface}
+      )
+
+    conn = %{conn | context: context, service_manager: service_manager, desktop: desktop}
+    query_interface(conn, desktop, "com.sun.star.frame.XComponentLoader")
     update(&%{&1 | bootstrapped: &1.queried})
     if settings != [], do: URP.Bridge.apply_settings(conn, settings)
     conn
