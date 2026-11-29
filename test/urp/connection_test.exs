@@ -51,60 +51,60 @@ defmodule URP.ConnectionTest do
       header =
         P.header(4, "com.sun.star.bridge.XProtocolProperties", "UrpProtocolProperties", "tid")
 
-      P.send_frame(sock, [header, <<1::32>>])
-      recv_frame(sock, 1_000)
-      P.send_frame(sock, <<0x80, 0::32>>)
-      recv_frame(sock, 1_000)
-      P.send_frame(sock, <<5>>)
-      recv_frame(sock, 1_000)
+      Connection.send_block(sock, [header, <<1::32>>])
+      Connection.recv_block(sock, 1_000)
+      Connection.send_block(sock, <<0x80, 0::32>>)
+      Connection.recv_block(sock, 1_000)
+      Connection.send_block(sock, <<5>>)
+      Connection.recv_block(sock, 1_000)
     end
 
-    defp recv_frame(sock, timeout \\ 5_000) do
-      {1, payload} = P.recv_block(sock, timeout)
-      payload
-    end
-
-    # Our requests carry the function in their second byte. queryInterface (0)
-    # is answered with an object in an any, release (2) is one-way, object
-    # creation calls (3, 4) return an object, and filters (6) follow `script`.
+    # queryInterface (0) returns an object in an any, release (2) is one-way
+    # (possibly batched), object creation (3, 4) returns an object, and filters
+    # (6) follow `script`.
     defp serve(sock, script, oid, notify) do
-      case recv_frame(sock) do
-        <<_flags, 0, _::binary>> ->
-          reply(sock, P.encode(:any, {{:interface, @interface}, oid}))
+      {count, payload} = Connection.recv_block(sock, 5_000)
+      {messages, _reader} = P.decode_block(payload, count, P.reader())
 
-        <<_flags, 2, _::binary>> ->
-          :ok
+      for {:request, function} <- messages do
+        case function do
+          0 ->
+            reply(sock, P.encode(:any, {{:interface, @interface}, oid}))
 
-        <<_flags, function, _::binary>> when function in [3, 4] ->
-          reply(sock, P.encode({:interface, @interface}, oid))
+          2 ->
+            :ok
 
-        <<_flags, 6, _::binary>> ->
-          filters = P.encode({:sequence, :string}, ["a", "b"])
+          f when f in [3, 4] ->
+            reply(sock, P.encode({:interface, @interface}, oid))
 
-          case Agent.get_and_update(script, &List.pop_at(&1, 0)) do
-            nil ->
-              reply(sock, filters)
+          6 ->
+            filters = P.encode({:sequence, :string}, ["a", "b"])
 
-            :hang_up ->
-              :gen_tcp.close(sock)
+            case Agent.get_and_update(script, &List.pop_at(&1, 0)) do
+              nil ->
+                reply(sock, filters)
 
-            :say_nothing ->
-              receive do: (:never -> :ok)
+              :hang_up ->
+                :gen_tcp.close(sock)
 
-            :gate ->
-              send(notify, {:gated, oid, self()})
+              :say_nothing ->
+                receive do: (:never -> :ok)
 
-              receive do
-                :reply -> reply(sock, filters)
-                :hang_up -> :gen_tcp.close(sock)
-              end
-          end
+              :gate ->
+                send(notify, {:gated, oid, self()})
+
+                receive do
+                  :reply -> reply(sock, filters)
+                  :hang_up -> :gen_tcp.close(sock)
+                end
+            end
+        end
       end
 
       serve(sock, script, oid, notify)
     end
 
-    defp reply(sock, body), do: P.send_frame(sock, [<<0x80>>, body])
+    defp reply(sock, body), do: Connection.send_block(sock, [<<0x80>>, body])
   end
 
   defp start_pool(script, opts \\ []) do
@@ -180,7 +180,7 @@ defmodule URP.ConnectionTest do
       assert filters(pool) == {:ok, ["a", "b"]}
       wait_idle(pool)
 
-      P.send_frame(sock, P.header(2, "com.sun.star.uno.XInterface", "idle-rel", "tid"))
+      Connection.send_block(sock, P.header(2, "com.sun.star.uno.XInterface", "idle-rel", "tid"))
       assert_receive {:accepted, "idle-rel", _sock2}, 1_000
       assert filters(pool) == {:ok, ["a", "b"]}
     end

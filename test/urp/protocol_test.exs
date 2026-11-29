@@ -10,6 +10,21 @@ defmodule URP.ProtocolTest do
 
   @null <<0, 0xFFFF::16>>
 
+  describe "encode_block/2 and decode_header/2" do
+    test "wraps payload with byte size and message count" do
+      block = IO.iodata_to_binary(P.encode_block(["ab", "cde"], 2))
+      assert <<5::32, 2::32, "abcde">> = block
+      assert {:ok, 5, 2} = P.decode_header(binary_part(block, 0, 8))
+    end
+
+    test "rejects empty, zero-count, truncated, or oversized headers" do
+      assert :error = P.decode_header(<<0::32, 1::32>>)
+      assert :error = P.decode_header(<<10::32, 0::32>>)
+      assert :error = P.decode_header(<<1024::32, 1::32>>, 64)
+      assert :error = P.decode_header(<<1, 2, 3>>)
+    end
+  end
+
   describe "decode_message/2 — request" do
     test "reads an 8-bit function id from a long header" do
       assert {{:request, 3}, @reader} = P.decode_message(<<0xC0, 3>>, @reader)

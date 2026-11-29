@@ -56,8 +56,8 @@ case System.argv() do
     functions = [
       {URP.Bridge, :uno, 4},
       {URP.Connection, :invoke, 5},
-      {URP.Protocol, :send_frame, 2},
-      {URP.Protocol, :recv_block, 3}
+      {URP.Connection, :send_block, 3},
+      {URP.Connection, :recv_block, 3}
     ]
 
     for mfa <- functions, do: :erlang.trace_pattern(mfa, [{:_, [], [{:return_trace}]}], [:local])
@@ -91,11 +91,11 @@ case System.argv() do
           shown = Enum.map_join(args, ", ", fn {type, value} -> show.(show, type, value) end)
           {calls, method, %{call: "#{label}(#{shown})", at: at, sent: 0, received: 0}}
 
-        {_, _, :call, {URP.Protocol, :send_frame, [_sock, frame]}, _at},
+        {_, _, :call, {URP.Connection, :send_block, [_sock, frame, _count]}, _at},
         {calls, method, %{} = open} ->
           {calls, method, %{open | sent: open.sent + 8 + IO.iodata_length(frame)}}
 
-        {_, _, :return_from, {URP.Protocol, :recv_block, 3}, {_count, payload}, _at},
+        {_, _, :return_from, {URP.Connection, :recv_block, 3}, {_count, payload}, _at},
         {calls, method, %{} = open} ->
           {calls, method, %{open | received: open.received + 8 + byte_size(payload)}}
 
