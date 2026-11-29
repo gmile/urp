@@ -170,7 +170,10 @@ defmodule URP.LeaseTest do
       # Wait until n1 holds the lease with 3 jobs queued behind it, then queue n2
       # and wait until n2 is watching the sid in :pg before releasing n1's first job.
       assert_receive {:gated, "fair-sid", h1}, 5_000
-      assert eventually(fn -> :queue.len(:erpc.call(n1, :sys, :get_state, [:fair]).jobs) == 3 end)
+
+      assert eventually(fn ->
+               match?({:ok, %{queued: 3}}, :erpc.call(n1, URP, :status, [[pool: :fair]]))
+             end)
 
       n2_task =
         Task.async(fn ->

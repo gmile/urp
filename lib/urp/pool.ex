@@ -37,6 +37,14 @@ defmodule URP.Pool do
 
   @type job :: %{fun: (Connection.t() -> term()), deadline: timeout(), timeout: timeout()}
 
+  @type status :: %{
+          connections: non_neg_integer(),
+          connected: non_neg_integer(),
+          ready: non_neg_integer(),
+          busy: non_neg_integer(),
+          queued: non_neg_integer()
+        }
+
   def options_schema, do: @options
 
   @spec start_link(keyword()) :: Supervisor.on_start()
@@ -50,7 +58,8 @@ defmodule URP.Pool do
       %{
         id: :queue,
         start:
-          {GenServer, :start_link, [__MODULE__, [max_queue_size: max_queue_size], [name: name]]}
+          {GenServer, :start_link,
+           [__MODULE__, [max_queue_size: max_queue_size, connections: size], [name: name]]}
       }
       | for index <- 0..(size - 1)//1 do
           Supervisor.child_spec({Connection, [pool: name, index: index] ++ opts}, id: index)
@@ -88,6 +97,15 @@ defmodule URP.Pool do
 
       {result, measurements, Map.put(meta, :result, elem(result, 0))}
     end)
+  end
+
+  @spec status(GenServer.server(), keyword()) :: {:ok, status()} | {:error, URP.Error.t()}
+  def status(pool, opts \\ []) do
+    timeout = Keyword.get(opts, :timeout, @default_timeout)
+    {:ok, GenServer.call(pool, :status, timeout)}
+  catch
+    :exit, {:timeout, _} -> {:error, URP.Error.exception(reason: :timeout)}
+    :exit, _ -> {:error, URP.Error.exception(reason: :unavailable)}
   end
 
   @spec ready(GenServer.server(), Lease.soffice_id()) :: :ok
@@ -128,11 +146,29 @@ defmodule URP.Pool do
        waiting_sids: %{},
        yielded: %{},
        retrying: false,
+       connections: Keyword.get(opts, :connections, 0),
        max_queue_size: Keyword.get(opts, :max_queue_size, :infinity)
      }}
   end
 
   @impl GenServer
+  def handle_call(:status, _from, state) do
+    live_jobs = :queue.filter(&live_job?/1, state.jobs)
+    ready = length(state.ready)
+    busy = map_size(state.held)
+    connected = ready + busy
+
+    status = %{
+      connections: max(state.connections, connected),
+      connected: connected,
+      ready: ready,
+      busy: busy,
+      queued: :queue.len(live_jobs)
+    }
+
+    {:reply, status, %{state | jobs: live_jobs}}
+  end
+
   def handle_call({:run, job}, from, state) do
     state = dispatch(%{state | jobs: :queue.in({from, job}, state.jobs)})
 

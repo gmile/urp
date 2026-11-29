@@ -56,8 +56,8 @@ defmodule URP do
 
   ## Diagnostics
 
-  `version/1` and `filters/1` ask `soffice` about itself. Each takes `:pool`
-  and `:timeout`.
+  `version/1`, `filters/1` and `status/1` inspect `soffice` and the local pool.
+  Each takes `:pool` and `:timeout`.
 
   ## Testing
 
@@ -69,6 +69,15 @@ defmodule URP do
 
   @type setting :: {String.t(), String.t(), boolean() | integer() | String.t()}
   @type output :: :binary | Path.t()
+
+  @typedoc "Point-in-time snapshot of a pool's connections and queue."
+  @type status :: %{
+          connections: non_neg_integer(),
+          connected: non_neg_integer(),
+          ready: non_neg_integer(),
+          busy: non_neg_integer(),
+          queued: non_neg_integer()
+        }
 
   @server {:or, [:atom, :pid, {:tuple, [:atom, :any]}, {:tuple, [:atom, :atom, :any]}]}
 
@@ -109,9 +118,16 @@ defmodule URP do
   @spec filters(keyword()) :: {:ok, [String.t()]} | {:error, error()}
   def filters(opts \\ []), do: query(:filters, opts)
 
+  @doc "Snapshot of a pool's connections (`:connections`, `:connected`, `:ready`, `:busy`) and `:queued` callers."
+  @spec status(keyword()) :: {:ok, status()} | {:error, error()}
+  def status(opts \\ []), do: query(:status, opts)
+
   defp query(operation, opts) do
     {pool, opts} = opts |> NimbleOptions.validate!(@query_options) |> Keyword.pop!(:pool)
-    URP.Pool.run(pool, operation, opts, &apply(URP.Bridge, operation, [&1]))
+
+    if operation == :status,
+      do: URP.Pool.status(pool, opts),
+      else: URP.Pool.run(pool, operation, opts, &apply(URP.Bridge, operation, [&1]))
   end
 
   @scalar {:or, [:boolean, :integer, :string]}

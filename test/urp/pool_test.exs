@@ -202,4 +202,25 @@ defmodule URP.PoolTest do
     GenServer.reply(from, :done)
     assert_receive {^ref, :done}
   end
+
+  test "status/1 reports ready, busy, and live queued counts", %{pool: pool} do
+    assert {:ok, %{connections: 0, connected: 0, ready: 0, busy: 0, queued: 0}} =
+             URP.status(pool: pool)
+
+    Pool.ready(pool)
+
+    assert {:ok, %{connections: 1, connected: 1, ready: 1, busy: 0, queued: 0}} =
+             URP.status(pool: pool)
+
+    ref = enqueue(pool, job())
+    assert_receive {:job, from, _job}
+    enqueue(pool, job())
+    enqueue(pool, job(Pool.deadline(-1)))
+
+    assert {:ok, %{connections: 1, connected: 1, ready: 0, busy: 1, queued: 1}} =
+             URP.status(pool: pool)
+
+    GenServer.reply(from, :done)
+    assert_receive {^ref, :done}
+  end
 end

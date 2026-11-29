@@ -180,6 +180,8 @@ defmodule URPTest do
 
       assert {:ok, filters} = URP.filters()
       assert "writer_pdf_Export" in filters
+
+      assert {:ok, %{connections: 1, connected: 1, queued: 0}} = URP.status()
     end
   end
 
@@ -257,6 +259,7 @@ defmodule URPTest do
     test "a pool that is not started returns :unavailable" do
       assert {:error, %URP.Error{reason: :unavailable}} = URP.version(pool: :nowhere)
       assert {:error, %URP.Error{reason: :unavailable}} = URP.version()
+      assert {:error, %URP.Error{reason: :unavailable}} = URP.status(pool: :nowhere)
     end
   end
 end
