@@ -36,28 +36,25 @@ defmodule URP do
   `soffice` cannot be told to stop: it finishes every call it was sent, and
   keeps a document it loaded until it is told to close it. So each connection
   is a process of its own that sees a job through. A caller waits `:timeout`
-  and then gets `{:error, :timeout}`, while the connection waits for `soffice`,
+  and then gets `{:error, %URP.Error{reason: :timeout}}`, while the connection waits for `soffice`,
   closes the document, frees what it held and only then takes another job.
   It reconnects only if `soffice` says nothing for the whole `:drain_timeout`.
   See `URP.Telemetry` for the event this emits.
 
   ## Errors
 
-  A failure is `{:error, reason}`. A string is the reason this one job failed,
-  from `soffice` or from reading the input or writing the output; the next
-  call may well succeed. An atom means there was no answer to be had:
-  `:timeout` if none came within `:timeout`, `:closed` or a POSIX error if the
-  socket failed, `:unavailable` if the pool is not running and
-  `:protocol_error` if the exchange went wrong, with the details logged.
+  Every failure returns `{:error, %URP.Error{reason: reason, message: message}}`.
+  `:uno` and `:io` mean this one job failed (the next call may well succeed);
+  `:timeout`, `:closed`, `:unavailable`, `:protocol_error` or a POSIX atom mean
+  there was no answer to be had.
 
       case URP.convert(path, filter: "writer_pdf_Export", output: pdf) do
         {:ok, ^pdf} -> :converted
-        {:error, message} when is_binary(message) -> {:refused, message}
-        {:error, reason} -> {:unavailable, reason}
+        {:error, %URP.Error{reason: reason}} when reason in [:uno, :io] -> {:refused, reason}
+        {:error, %URP.Error{reason: reason}} -> {:unavailable, reason}
       end
 
-  The functions ending in `!` return the bare result and raise `URP.Error` for
-  a string and `URP.SocketError` for an atom.
+  The functions ending in `!` return the bare result and raise `URP.Error`.
 
   ## Diagnostics
 
@@ -69,8 +66,8 @@ defmodule URP do
   See `URP.Test` for stubbing conversions without a `soffice`.
   """
 
-  @typedoc "Why a call failed; see the Errors section of the module documentation."
-  @type error :: String.t() | atom()
+  @typedoc "Why a call failed; see `URP.Error`."
+  @type error :: URP.Error.t()
 
   @type setting :: {String.t(), String.t(), boolean() | integer() | String.t()}
   @type output :: Path.t() | :binary | (binary() -> any())
@@ -251,8 +248,7 @@ defmodule URP do
 
   defp unwrap!({:ok, value}), do: value
   defp unwrap!(:ok), do: :ok
-  defp unwrap!({:error, message}) when is_binary(message), do: raise(URP.Error, message)
-  defp unwrap!({:error, reason}), do: raise(URP.SocketError, reason: reason)
+  defp unwrap!({:error, %URP.Error{} = error}), do: raise(error)
 
   # Pools start on first use: the one configured under `config :urp, :default`
   # when no `:pool` is given, otherwise the named one under `config :urp, :pools`.

@@ -91,14 +91,14 @@ defmodule URP.Protocol do
   def send_frame(sock, payload) do
     case :gen_tcp.send(sock, [<<IO.iodata_length(payload)::32, 1::32>>, payload]) do
       :ok -> :ok
-      {:error, reason} -> raise URP.SocketError, reason: reason
+      {:error, reason} -> raise URP.Error, reason: reason
     end
   end
 
   @doc """
   Receive a single URP block, returning the payload.
 
-  Raises `URP.SocketError` when the socket fails or nothing arrives within
+  Raises `URP.Error` when the socket fails or nothing arrives within
   `timeout`.
   """
   @spec recv_frame(:gen_tcp.socket(), timeout()) :: binary()
@@ -114,7 +114,7 @@ defmodule URP.Protocol do
   defp recv(sock, size, timeout) do
     case :gen_tcp.recv(sock, size, timeout) do
       {:ok, payload} -> payload
-      {:error, reason} -> raise URP.SocketError, reason: reason
+      {:error, reason} -> raise URP.Error, reason: reason
     end
   end
 

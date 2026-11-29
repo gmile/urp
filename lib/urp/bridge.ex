@@ -58,7 +58,7 @@ defmodule URP.Bridge do
           0,
           properties
         ]) ||
-          raise URP.Error, "soffice could not load the document"
+          raise URP.Error, reason: :uno, message: "soffice could not load the document"
 
       try do
         fun.(document)
@@ -75,7 +75,7 @@ defmodule URP.Bridge do
   defp dispose(conn, document) do
     UNO.call(conn, document, :dispose)
   rescue
-    URP.Error -> :ok
+    e in URP.Error -> if e.reason == :uno, do: :ok, else: reraise(e, __STACKTRACE__)
   after
     Connection.release(conn, document)
   end
@@ -88,7 +88,9 @@ defmodule URP.Bridge do
         bytes
 
       {:error, reason} ->
-        raise URP.Error, "could not read file #{path}: #{:file.format_error(reason)}"
+        raise URP.Error,
+          reason: :io,
+          message: "could not read file #{path}: #{:file.format_error(reason)}"
     end
   end
 

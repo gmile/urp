@@ -93,14 +93,14 @@ defmodule URPTest do
 
       settings = [{cache, "NoSuchSetting", 1}]
 
-      assert {:error, "NoSuchSetting"} =
+      assert {:error, %URP.Error{reason: :uno, message: "NoSuchSetting"}} =
                text({:binary, build_test_docx()}, [settings: settings] ++ opts)
     end
   end
 
   describe "a job that fails" do
     test "for want of its input says so, and the next one runs" do
-      assert {:error, message} =
+      assert {:error, %URP.Error{reason: :io, message: message}} =
                text("/tmp/urp_missing_#{System.unique_integer([:positive])}.docx")
 
       assert message =~ "no such file"
@@ -111,7 +111,7 @@ defmodule URPTest do
     test "in soffice leaves no output file behind" do
       path = tmp_path("pdf")
 
-      assert {:error, message} =
+      assert {:error, %URP.Error{reason: :uno, message: message}} =
                URP.convert({:binary, build_test_docx()}, filter: "no-such-filter", output: path)
 
       assert is_binary(message)
@@ -119,7 +119,7 @@ defmodule URPTest do
     end
 
     test "in its output function says so, and the next one runs" do
-      assert {:error, message} =
+      assert {:error, %URP.Error{reason: :io, message: message}} =
                text({:binary, build_test_docx()}, output: fn _chunk -> raise "sink exploded" end)
 
       assert message =~ "sink exploded"
@@ -159,7 +159,9 @@ defmodule URPTest do
       slow = fn _chunk -> Process.sleep(300) end
 
       for _ <- 1..3 do
-        assert {:error, :timeout} = text({:binary, build_test_docx()}, output: slow, timeout: 100)
+        assert {:error, %URP.Error{reason: :timeout}} =
+                 text({:binary, build_test_docx()}, output: slow, timeout: 100)
+
         assert_receive {:drain, %{duration: duration}, %{result: :ok}}, 30_000
         assert duration > 0
       end
@@ -247,17 +249,20 @@ defmodule URPTest do
       end
     end
 
-    test "convert!/2 returns the result, and raises by the kind of failure" do
+    test "convert!/2 returns the result, and raises URP.Error on failure" do
       opts = [filter: @pdf, output: :binary]
 
       URP.Test.stub(fn _input, _opts -> {:ok, "bytes"} end)
       assert URP.convert!({:binary, "b"}, opts) == "bytes"
 
-      URP.Test.stub(fn _input, _opts -> {:error, "soffice refused"} end)
+      URP.Test.stub(fn _input, _opts ->
+        {:error, URP.Error.exception(reason: :uno, message: "soffice refused")}
+      end)
+
       assert_raise URP.Error, "soffice refused", fn -> URP.convert!({:binary, "b"}, opts) end
 
-      URP.Test.stub(fn _input, _opts -> {:error, :closed} end)
-      assert_raise URP.SocketError, fn -> URP.convert!({:binary, "b"}, opts) end
+      URP.Test.stub(fn _input, _opts -> {:error, URP.Error.exception(reason: :closed)} end)
+      assert_raise URP.Error, ~r/closed/, fn -> URP.convert!({:binary, "b"}, opts) end
     end
 
     test "a pool that is not configured is an error" do

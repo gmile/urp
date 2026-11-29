@@ -1,4 +1,4 @@
-defmodule URP.SocketErrorTest do
+defmodule URP.ErrorTest do
   use ExUnit.Case, async: true
 
   alias URP.Protocol, as: P
@@ -6,7 +6,7 @@ defmodule URP.SocketErrorTest do
   defp socket_pair do
     {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
     {:ok, port} = :inet.port(listen)
-    {:ok, client} = :gen_tcp.connect(~c"localhost", port, [:binary, active: false])
+    {:ok, client} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false])
     {:ok, server} = :gen_tcp.accept(listen, 1_000)
     :gen_tcp.close(listen)
 
@@ -31,7 +31,7 @@ defmodule URP.SocketErrorTest do
     test "raises with reason :timeout when soffice stops answering" do
       {client, _server} = socket_pair()
 
-      error = assert_raise(URP.SocketError, fn -> P.recv_frame(client, 10) end)
+      error = assert_raise(URP.Error, fn -> P.recv_frame(client, 10) end)
 
       assert error.reason == :timeout
       assert Exception.message(error) == "soffice did not answer in time"
@@ -41,19 +41,18 @@ defmodule URP.SocketErrorTest do
       {client, server} = socket_pair()
       :gen_tcp.close(server)
 
-      assert %URP.SocketError{reason: :closed} =
-               assert_raise(URP.SocketError, fn -> P.recv_frame(client, 1_000) end)
+      assert %URP.Error{reason: :closed} =
+               assert_raise(URP.Error, fn -> P.recv_frame(client, 1_000) end)
     end
 
     test "raises with reason :closed while reading the body of an announced frame" do
       {client, server} = socket_pair()
 
-      # Announce 64 bytes, deliver 4, then hang up.
       :ok = :gen_tcp.send(server, [<<64::32, 1::32>>, "abcd"])
       :gen_tcp.close(server)
 
-      assert %URP.SocketError{reason: :closed} =
-               assert_raise(URP.SocketError, fn -> P.recv_frame(client, 1_000) end)
+      assert %URP.Error{reason: :closed} =
+               assert_raise(URP.Error, fn -> P.recv_frame(client, 1_000) end)
     end
   end
 
@@ -63,24 +62,31 @@ defmodule URP.SocketErrorTest do
       :gen_tcp.close(server)
       :gen_tcp.close(client)
 
-      error = assert_raise(URP.SocketError, fn -> P.send_frame(client, "a request") end)
+      error = assert_raise(URP.Error, fn -> P.send_frame(client, "a request") end)
 
       assert is_atom(error.reason)
     end
   end
 
-  describe inspect(&URP.SocketError.exception/1) do
-    test "explains the reasons a caller is expected to act on" do
-      assert Exception.message(URP.SocketError.exception(reason: :timeout)) ==
+  describe inspect(&URP.Error.exception/1) do
+    test "explains each structured reason" do
+      assert Exception.message(URP.Error.exception(reason: :timeout)) ==
                "soffice did not answer in time"
 
-      assert Exception.message(URP.SocketError.exception(reason: :closed)) ==
+      assert Exception.message(URP.Error.exception(reason: :closed)) ==
                "soffice closed the connection"
-    end
 
-    test "formats a POSIX reason it has no wording for" do
-      assert Exception.message(URP.SocketError.exception(reason: :econnreset)) ==
+      assert Exception.message(URP.Error.exception(reason: :unavailable)) ==
+               "the pool is not running"
+
+      assert Exception.message(URP.Error.exception(reason: :protocol_error)) =~
+               "went wrong"
+
+      assert Exception.message(URP.Error.exception(reason: :econnreset)) ==
                "socket failed: connection reset by peer"
+
+      assert Exception.message(URP.Error.exception(reason: :uno, message: "bad filter")) ==
+               "bad filter"
     end
   end
 end

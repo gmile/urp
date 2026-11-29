@@ -28,7 +28,7 @@ defmodule URP.ConnectionTest do
           handshake(sock)
           serve(sock, script, oid, notify)
         rescue
-          URP.SocketError -> :ok
+          URP.Error -> :ok
         end
       end)
 
@@ -124,7 +124,7 @@ defmodule URP.ConnectionTest do
     test "reconnects after soffice hangs up on a job, which fails" do
       pool = start_pool([:hang_up])
 
-      assert services(pool) == {:error, :closed}
+      assert {:error, %URP.Error{reason: :closed}} = services(pool)
       assert services(pool) == {:ok, ["a", "b"]}
     end
 
@@ -147,8 +147,8 @@ defmodule URP.ConnectionTest do
       on_exit(fn -> :telemetry.detach("connection-test") end)
       pool = start_pool([:say_nothing], drain_timeout: 200)
 
-      assert services(pool, timeout: 50) == {:error, :timeout}
-      assert_receive {:drain, {:error, :timeout}}, 1_000
+      assert {:error, %URP.Error{reason: :timeout}} = services(pool, timeout: 50)
+      assert_receive {:drain, {:error, %URP.Error{reason: :timeout}}}, 1_000
       assert services(pool) == {:ok, ["a", "b"]}
     end
 
