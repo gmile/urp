@@ -187,35 +187,12 @@ defmodule URP.Bridge do
     UNO.call(conn, access, :get_by_name, ["ooSetupVersionAboutBox"])
   end
 
-  @doc "The soffice locale, such as `\"en-US\"`."
-  @spec locale(Connection.t()) :: String.t()
-  def locale(conn) do
-    access = configuration(conn, "ConfigurationAccess", "/org.openoffice.Setup/L10N")
-    UNO.call(conn, access, :get_by_name, ["ooLocale"])
-  end
-
-  @doc "Every service name registered in the UNO service manager."
-  @spec services(Connection.t()) :: [String.t()]
-  def services(conn) do
-    UNO.call(conn, conn.service_manager, :get_available_service_names)
-  end
-
   @doc "Every filter name registered in soffice."
   @spec filters(Connection.t()) :: [String.t()]
   def filters(conn) do
     UNO.call(
       conn,
       UNO.create_instance(conn, "com.sun.star.document.FilterFactory"),
-      :get_element_names
-    )
-  end
-
-  @doc "Every document type name registered in soffice."
-  @spec types(Connection.t()) :: [String.t()]
-  def types(conn) do
-    UNO.call(
-      conn,
-      UNO.create_instance(conn, "com.sun.star.document.TypeDetection"),
       :get_element_names
     )
   end

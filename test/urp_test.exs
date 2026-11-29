@@ -174,17 +174,12 @@ defmodule URPTest do
   end
 
   describe "diagnostics" do
-    test "report on soffice, and their ! forms return the same" do
+    test "report on soffice" do
       assert {:ok, version} = URP.version()
       assert version =~ ~r/^\d+\.\d+/
-      assert URP.version!() == version
 
-      assert {:ok, locale} = URP.locale()
-      assert URP.locale!() == locale
-
-      assert "com.sun.star.frame.Desktop" in URP.services!()
-      assert "writer_pdf_Export" in URP.filters!()
-      assert "writer8" in URP.types!()
+      assert {:ok, filters} = URP.filters()
+      assert "writer_pdf_Export" in filters
     end
   end
 

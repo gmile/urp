@@ -49,7 +49,7 @@ defmodule URP.ConnectionTest do
 
     # Our requests carry the function in their second byte. queryInterface (0)
     # is answered with an object in an any, the calls that make objects (3, 4)
-    # with an object, and the ask for services (5) as the script says.
+    # with an object, and the ask for filters (6) as the script says.
     defp serve(sock, script, oid, notify) do
       case recv_frame(sock, 5_000) do
         <<_flags, 0, _::binary>> ->
@@ -58,16 +58,16 @@ defmodule URP.ConnectionTest do
         <<_flags, function, _::binary>> when function in [3, 4] ->
           reply(sock, P.encode({:interface, @interface}, oid))
 
-        <<_flags, 5, _::binary>> ->
+        <<_flags, 6, _::binary>> ->
           if notify, do: send(notify, {:call, :start, oid})
-          services = P.encode({:sequence, :string}, ["a", "b"])
+          filters = P.encode({:sequence, :string}, ["a", "b"])
           step = Agent.get_and_update(script, &List.pop_at(&1, 0))
           if match?({:after, _}, step), do: Process.sleep(elem(step, 1))
           if step == :say_nothing, do: Process.sleep(2_000)
           if notify, do: send(notify, {:call, :stop, oid})
 
           if step in [nil, :answer_then_hang_up] or match?({:after, _}, step),
-            do: reply(sock, services)
+            do: reply(sock, filters)
 
           if step in [:hang_up, :answer_then_hang_up], do: :gen_tcp.close(sock)
       end
@@ -113,28 +113,28 @@ defmodule URP.ConnectionTest do
     name
   end
 
-  defp services(pool, opts \\ []), do: Pool.run(pool, :services, opts, &Bridge.services/1)
+  defp filters(pool, opts \\ []), do: Pool.run(pool, :filters, opts, &Bridge.filters/1)
 
   def drained(_event, _measurements, meta, test), do: send(test, {:drain, meta.result})
 
   describe "a connection" do
     test "runs a job" do
-      assert services(start_pool([])) == {:ok, ["a", "b"]}
+      assert filters(start_pool([])) == {:ok, ["a", "b"]}
     end
 
     test "reconnects after soffice hangs up on a job, which fails" do
       pool = start_pool([:hang_up])
 
-      assert {:error, %URP.Error{reason: :closed}} = services(pool)
-      assert services(pool) == {:ok, ["a", "b"]}
+      assert {:error, %URP.Error{reason: :closed}} = filters(pool)
+      assert filters(pool) == {:ok, ["a", "b"]}
     end
 
     test "reconnects before a job if soffice hung up while it was idle" do
       pool = start_pool([:answer_then_hang_up])
 
-      assert services(pool) == {:ok, ["a", "b"]}
+      assert filters(pool) == {:ok, ["a", "b"]}
       Process.sleep(50)
-      assert services(pool) == {:ok, ["a", "b"]}
+      assert filters(pool) == {:ok, ["a", "b"]}
     end
 
     test "gives up on a soffice that says nothing for drain_timeout, and reconnects" do
@@ -148,14 +148,14 @@ defmodule URP.ConnectionTest do
       on_exit(fn -> :telemetry.detach("connection-test") end)
       pool = start_pool([:say_nothing], drain_timeout: 200)
 
-      assert {:error, %URP.Error{reason: :timeout}} = services(pool, timeout: 50)
+      assert {:error, %URP.Error{reason: :timeout}} = filters(pool, timeout: 50)
       assert_receive {:drain, {:error, %URP.Error{reason: :timeout}}}, 1_000
-      assert services(pool) == {:ok, ["a", "b"]}
+      assert filters(pool) == {:ok, ["a", "b"]}
     end
 
     test "finishes the job in hand when its pool is stopped" do
       pool = start_pool(after: 200)
-      job = Task.async(fn -> services(pool) end)
+      job = Task.async(fn -> filters(pool) end)
       Process.sleep(50)
 
       stop_supervised!(pool)
@@ -173,7 +173,7 @@ defmodule URP.ConnectionTest do
 
       tasks =
         for pool <- [pool_a, pool_a, pool_b, pool_b, pool_c, pool_c],
-            do: Task.async(fn -> services(pool) end)
+            do: Task.async(fn -> filters(pool) end)
 
       assert Enum.all?(Task.await_many(tasks, 5_000), &(&1 == {:ok, ["a", "b"]}))
       assert {%{"s1" => 1, "s2" => 1}, 2} = FakeSoffice.peak_concurrency(6)
