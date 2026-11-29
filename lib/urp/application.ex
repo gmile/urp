@@ -5,11 +5,6 @@ defmodule URP.Application do
 
   @impl true
   def start(_type, _args) do
-    children = [
-      URP.Lease,
-      {DynamicSupervisor, strategy: :one_for_one, name: URP.PoolSupervisor}
-    ]
-
-    Supervisor.start_link(children, strategy: :one_for_one, name: URP.Supervisor)
+    Supervisor.start_link([URP.Lease], strategy: :one_for_one, name: URP.Supervisor)
   end
 end

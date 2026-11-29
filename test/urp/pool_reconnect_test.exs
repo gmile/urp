@@ -37,16 +37,13 @@ defmodule URP.PoolReconnectTest do
       capture_log(fn ->
         pool =
           start_supervised!(
-            Supervisor.child_spec(
-              {URP.Pool,
-               name: pool_name,
-               host: "127.0.0.1",
-               port: port,
-               pool_size: 1,
-               backoff_initial: 10,
-               backoff_max: 30},
-              id: pool_name
-            )
+            {URP,
+             name: pool_name,
+             host: "127.0.0.1",
+             port: port,
+             pool_size: 1,
+             backoff_initial: 10,
+             backoff_max: 30}
           )
 
         for {attempt, delay} <- [{1, 10}, {2, 20}, {3, 30}, {4, 30}] do
@@ -84,17 +81,14 @@ defmodule URP.PoolReconnectTest do
     log =
       capture_log(fn ->
         start_supervised!(
-          Supervisor.child_spec(
-            {URP.Pool,
-             name: pool_name,
-             host: name,
-             port: port,
-             pool_size: 2,
-             connect_timeout: 100,
-             backoff_initial: 10,
-             backoff_max: 100},
-            id: pool_name
-          )
+          {URP,
+           name: pool_name,
+           host: name,
+           port: port,
+           pool_size: 2,
+           connect_timeout: 100,
+           backoff_initial: 10,
+           backoff_max: 100}
         )
 
         assert_receive {:telemetry_event, [:urp, :connection, :retry], %{attempt: 1},
@@ -129,20 +123,16 @@ defmodule URP.PoolReconnectTest do
     log =
       capture_log(fn ->
         start_supervised!(
-          Supervisor.child_spec(
-            {URP.Pool,
-             name: pool_name,
-             host: "127.0.0.1",
-             port: port,
-             pool_size: 1,
-             backoff_initial: 10,
-             backoff_max: 30},
-            id: pool_name
-          )
+          {URP,
+           name: pool_name,
+           host: "127.0.0.1",
+           port: port,
+           pool_size: 1,
+           backoff_initial: 10,
+           backoff_max: 30}
         )
 
-        assert {:error, %URP.Error{reason: :timeout}} =
-                 URP.Pool.run(pool_name, :version, [timeout: 20], &URP.Bridge.version/1)
+        assert {:error, %URP.Error{reason: :timeout}} = URP.version(pool: pool_name, timeout: 20)
 
         assert_receive {:telemetry_event, [:urp, :call, :start], %{system_time: system_time},
                         metadata}

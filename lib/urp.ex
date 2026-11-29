@@ -6,40 +6,38 @@ defmodule URP do
 
   ## Setup
 
-  With `:urp` among your dependencies, `convert/2` works against a `soffice`
-  on `localhost:2002`. To point it elsewhere:
+  Add `URP` to your application's supervision tree:
 
-      # config/runtime.exs — every key is optional, defaults shown
-      config :urp, :default,
-        host: "localhost",
-        port: 2002,
-        pool_size: 1,           # connections, each converting one document at a time
-        chunk_size: 1_048_576,  # bytes of a result read back per message
-        drain_timeout: 300_000, # ms soffice may stay silent before a connection is dropped
-        connect_timeout: 5_000, # ms
-        backoff_initial: 500,   # ms, first delay before reconnecting
-        backoff_max: 5_000      # ms, longest delay before reconnecting
+      # lib/my_app/application.ex
+      children = [
+        {URP, host: "soffice", port: 2002, pool_size: 2}
+      ]
 
-  For several `soffice` instances, configure named pools the same way and pick
-  one with the `:pool` option:
+  All options are optional; with defaults (`URP` in `children`) it connects to
+  `localhost:2002` with a pool of one connection. For several `soffice`
+  instances, start named pools and pass `:pool` on each call:
 
-      config :urp, :pools, spreadsheets: [host: "soffice-2"]
+      children = [
+        {URP, name: MyApp.WriterURP, host: "soffice-writer"},
+        {URP, name: MyApp.CalcURP, host: "soffice-calc"}
+      ]
 
-  A pool connects when it is first used. If its `:host` resolves to several
-  addresses, its connections are spread over them. URP runs at most one job at
-  a time against any given `soffice` process, across pools on the same node and
-  across connected Erlang nodes; connections and document I/O stay local to each
-  node.
+      URP.convert(path, filter: "calc_pdf_Export", pool: MyApp.CalcURP)
+
+  If a pool's `:host` resolves to several addresses, its connections are spread
+  over them. URP runs at most one job at a time against any given `soffice`
+  process, across pools on the same node and across connected Erlang nodes;
+  connections and document I/O stay local to each node.
 
   ## Calls that outlive `:timeout`
 
   `soffice` cannot be told to stop: it finishes every call it was sent, and
   keeps a document it loaded until it is told to close it. So each connection
   is a process of its own that sees a job through. A caller waits `:timeout`
-  and then gets `{:error, %URP.Error{reason: :timeout}}`, while the connection waits for `soffice`,
-  closes the document, frees what it held and only then takes another job.
-  It reconnects only if `soffice` says nothing for the whole `:drain_timeout`.
-  See `URP.Telemetry` for the event this emits.
+  and then gets `{:error, %URP.Error{reason: :timeout}}`, while the connection
+  waits for `soffice`, closes the document, frees what it held and only then
+  takes another job. It reconnects only if `soffice` says nothing for the whole
+  `:drain_timeout`. See `URP.Telemetry` for the event this emits.
 
   ## Errors
 
@@ -72,8 +70,34 @@ defmodule URP do
   @type setting :: {String.t(), String.t(), boolean() | integer() | String.t()}
   @type output :: :binary | Path.t()
 
+  @server {:or, [:atom, :pid, {:tuple, [:atom, :any]}, {:tuple, [:atom, :atom, :any]}]}
+
+  @doc """
+  Start a URP pool supervisor linked to the caller.
+
+  ## Options
+
+  #{NimbleOptions.docs(URP.Pool.options_schema())}
+  """
+  @spec start_link(keyword()) :: Supervisor.on_start()
+  def start_link(opts \\ []) do
+    opts |> Keyword.put_new(:name, __MODULE__) |> URP.Pool.start_link()
+  end
+
+  @doc false
+  @spec child_spec(keyword()) :: Supervisor.child_spec()
+  def child_spec(opts) do
+    opts = Keyword.put_new(opts, :name, __MODULE__)
+
+    %{
+      id: Keyword.fetch!(opts, :name),
+      start: {__MODULE__, :start_link, [opts]},
+      type: :supervisor
+    }
+  end
+
   @query_options NimbleOptions.new!(
-                   pool: [type: :atom],
+                   pool: [type: @server, default: __MODULE__],
                    timeout: [type: :timeout, default: 120_000]
                  )
 
@@ -86,8 +110,8 @@ defmodule URP do
   def filters(opts \\ []), do: query(:filters, opts)
 
   defp query(operation, opts) do
-    {pool, opts} = opts |> NimbleOptions.validate!(@query_options) |> Keyword.pop(:pool)
-    URP.Pool.run(ensure_pool!(pool), operation, opts, &apply(URP.Bridge, operation, [&1]))
+    {pool, opts} = opts |> NimbleOptions.validate!(@query_options) |> Keyword.pop!(:pool)
+    URP.Pool.run(pool, operation, opts, &apply(URP.Bridge, operation, [&1]))
   end
 
   @scalar {:or, [:boolean, :integer, :string]}
@@ -122,8 +146,10 @@ defmodule URP do
                        """
                      ],
                      pool: [
-                       type: :atom,
-                       doc: "Named pool to use, instead of the default one."
+                       type: @server,
+                       type_doc: "`t:GenServer.server/0`",
+                       default: __MODULE__,
+                       doc: "Pool to use, defaulting to `URP`."
                      ],
                      timeout: [
                        type: :timeout,
@@ -168,11 +194,11 @@ defmodule URP do
 
     with :error <- URP.Test.__fetch_stub__() do
       {output, validated} = Keyword.pop!(validated, :output)
-      {pool, validated} = Keyword.pop(validated, :pool)
+      {pool, validated} = Keyword.pop!(validated, :pool)
       {pool_opts, job_opts} = Keyword.split(validated, [:timeout])
 
       URP.Pool.run(
-        ensure_pool!(pool),
+        pool,
         :convert,
         pool_opts,
         &URP.Bridge.convert(&1, input, output, job_opts)
@@ -188,35 +214,4 @@ defmodule URP do
 
   defp unwrap!({:ok, value}), do: value
   defp unwrap!({:error, %URP.Error{} = error}), do: raise(error)
-
-  # Pools start on first use: the one configured under `config :urp, :default`
-  # when no `:pool` is given, otherwise the named one under `config :urp, :pools`.
-  @doc false
-  def ensure_pool!(nil), do: start_pool(URP.Pool.Default, Application.get_env(:urp, :default, []))
-
-  def ensure_pool!(name) do
-    case Keyword.fetch(Application.get_env(:urp, :pools, []), name) do
-      {:ok, config} ->
-        start_pool(:"URP.Pool.#{name}", config)
-
-      :error ->
-        raise ArgumentError,
-              "pool #{inspect(name)} is not configured. " <>
-                "Add it to config :urp, :pools, #{name}: [host: \"...\", port: 2002]"
-    end
-  end
-
-  defp start_pool(process, config) do
-    if is_nil(GenServer.whereis(process)) do
-      spec = {URP.Pool, Keyword.put(config, :name, process)}
-
-      # Losing a race to start the pool is as good as winning it.
-      with {:error, reason} <- DynamicSupervisor.start_child(URP.PoolSupervisor, spec),
-           nil <- GenServer.whereis(process) do
-        raise "could not start pool #{inspect(process)}: #{inspect(reason)}"
-      end
-    end
-
-    process
-  end
 end

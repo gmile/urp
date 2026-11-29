@@ -8,6 +8,11 @@ defmodule URPTest do
 
   @pdf "writer_pdf_Export"
 
+  setup tags do
+    if tags[:integration], do: start_supervised!(URP)
+    :ok
+  end
+
   # "Text" gives output that can be compared; a PDF differs from run to run.
   defp text(input, opts \\ []), do: URP.convert(input, Keyword.merge([filter: "Text"], opts))
 
@@ -35,9 +40,7 @@ defmodule URPTest do
 
     @tag :tmp_dir
     test "reads the result back a chunk at a time", %{tmp_dir: dir} do
-      port = Application.get_env(:urp, :default, [])[:port] || 2002
-      Application.put_env(:urp, :pools, small_chunks: [port: port, chunk_size: 1024])
-      on_exit(fn -> Application.delete_env(:urp, :pools) end)
+      start_supervised!({URP, name: :small_chunks, chunk_size: 1024})
 
       docx = File.read!("test/fixtures/sample3.docx")
       output = Path.join(dir, "out.txt")
@@ -65,7 +68,6 @@ defmodule URPTest do
     end
 
     test "applies pool settings on connect" do
-      port = Application.get_env(:urp, :default, [])[:port] || 2002
       cache = "org.openoffice.Office.Common/Cache/GraphicManager"
 
       settings = [
@@ -73,8 +75,7 @@ defmodule URPTest do
         {cache, "GraphicAllowedIdleTime", 20}
       ]
 
-      Application.put_env(:urp, :pools, configured: [port: port, settings: settings])
-      on_exit(fn -> Application.delete_env(:urp, :pools) end)
+      start_supervised!({URP, name: :configured, settings: settings})
 
       opts = [pool: :configured, filter_data: [UseLosslessCompression: true, FormsType: 1]]
       assert {:ok, _text} = text({:binary, build_test_docx()}, opts)
@@ -253,10 +254,9 @@ defmodule URPTest do
       assert_raise URP.Error, ~r/closed/, fn -> URP.convert!({:binary, "b"}, opts) end
     end
 
-    test "a pool that is not configured is an error" do
-      assert_raise ArgumentError, ~r/pool :nowhere is not configured/, fn ->
-        URP.version(pool: :nowhere)
-      end
+    test "a pool that is not started returns :unavailable" do
+      assert {:error, %URP.Error{reason: :unavailable}} = URP.version(pool: :nowhere)
+      assert {:error, %URP.Error{reason: :unavailable}} = URP.version()
     end
   end
 end
