@@ -134,7 +134,9 @@ defmodule URP.ConnectionTest do
     end
   end
 
-  defp wait_idle(pool), do: wait_until(fn -> :sys.get_state(pool).ready != [] end)
+  defp wait_idle(pool) do
+    wait_until(fn -> match?({:ok, %{ready: n}} when n > 0, URP.status(pool: pool)) end)
+  end
 
   defp wait_shutdown_queued(conn) do
     wait_until(fn ->
