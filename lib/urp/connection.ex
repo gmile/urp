@@ -8,7 +8,7 @@ defmodule URP.Connection do
   # in its own process, releases all non-bootstrapped UNO refs afterwards, and
   # traps exits to finish any in-flight job on shutdown.
 
-  use GenServer, shutdown: 30_000
+  use GenServer, restart: :transient, shutdown: 30_000
 
   alias URP.Pool
   alias URP.Protocol, as: P
@@ -67,27 +67,37 @@ defmodule URP.Connection do
   @impl GenServer
   def init(opts) do
     Process.flag(:trap_exit, true)
-    send(self(), {:connect, 1})
-    {:ok, opts |> Map.new() |> Map.merge(%{address: nil, conn: nil})}
+    data = Map.new(opts)
+
+    address =
+      if is_tuple(data.target), do: List.to_string(:inet.ntoa(data.target)), else: data.target
+
+    Pool.register(data.pool, data.target)
+    {:ok, Map.merge(data, %{address: address, conn: nil}), {:continue, {:connect, 1}}}
   end
+
+  @impl GenServer
+  def handle_continue({:connect, 1}, data), do: handle_info({:connect, 1}, data)
 
   @impl GenServer
   def terminate(_reason, %{conn: %__MODULE__{sock: sock}}), do: :gen_tcp.close(sock)
   def terminate(_reason, _data), do: :ok
 
   @impl GenServer
-  def handle_info({:connect, attempt}, %{conn: nil} = data) do
-    address = address(data.host, data.index)
-    formatted = if is_tuple(address), do: List.to_string(:inet.ntoa(address)), else: address
+  def handle_info(:retire, data) do
+    Pool.release(data.pool)
+    {:stop, :normal, data}
+  end
 
-    case connect(address, data) do
+  def handle_info({:connect, attempt}, %{conn: nil} = data) do
+    case connect(data) do
       {:ok, conn} ->
         send(self(), :ready)
-        {:noreply, %{data | conn: conn, address: formatted}}
+        {:noreply, %{data | conn: conn}}
 
       {:error, reason} ->
         delay = min(data.backoff_initial * Integer.pow(2, min(attempt - 1, 30)), data.backoff_max)
-        meta = %{host: data.host, address: formatted, port: data.port, reason: reason}
+        meta = %{host: data.host, address: data.address, port: data.port, reason: reason}
         :telemetry.execute([:urp, :connection, :retry], %{attempt: attempt, delay: delay}, meta)
 
         Logger.warning(
@@ -184,21 +194,7 @@ defmodule URP.Connection do
     end
   end
 
-  @spec address(String.t(), non_neg_integer()) :: :inet.ip_address() | String.t()
-  def address(host, index) do
-    charlist = String.to_charlist(host)
-
-    with {:error, _} <- :inet.getaddrs(charlist, :inet),
-         {:error, _} <- :inet.getaddrs(charlist, :inet6) do
-      host
-    else
-      {:ok, addresses} ->
-        addresses = addresses |> Enum.uniq() |> Enum.sort()
-        Enum.at(addresses, rem(index, length(addresses)))
-    end
-  end
-
-  defp connect(address, data) do
+  defp connect(data) do
     Process.put(__MODULE__, %{
       reader: P.reader(),
       refs: %{},
@@ -215,7 +211,7 @@ defmodule URP.Connection do
       send_timeout_close: true
     ]
 
-    target = if is_tuple(address), do: address, else: String.to_charlist(address)
+    target = if is_tuple(data.target), do: data.target, else: String.to_charlist(data.target)
 
     case :gen_tcp.connect(target, data.port, socket_opts, data.connect_timeout) do
       {:ok, sock} ->

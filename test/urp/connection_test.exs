@@ -280,47 +280,4 @@ defmodule URP.ConnectionTest do
       assert Enum.all?(Task.await_many(tasks, 5_000), &(&1 == {:ok, ["a", "b"]}))
     end
   end
-
-  describe "address/2" do
-    setup do
-      lookup = :inet_db.res_option(:lookup)
-      :inet_db.set_lookup([:file | lookup])
-      name = "soffice-#{System.unique_integer([:positive])}"
-      v6_name = "soffice-v6-#{System.unique_integer([:positive])}"
-      :inet_db.add_host({127, 0, 0, 102}, [String.to_charlist(name)])
-      :inet_db.add_host({127, 0, 0, 101}, [String.to_charlist(name)])
-      :inet_db.add_host({0xFD00, 0, 0, 0, 0, 0, 0, 2}, [String.to_charlist(v6_name)])
-      :inet_db.add_host({0xFD00, 0, 0, 0, 0, 0, 0, 1}, [String.to_charlist(v6_name)])
-
-      on_exit(fn ->
-        :inet_db.del_host({127, 0, 0, 101})
-        :inet_db.del_host({127, 0, 0, 102})
-        :inet_db.del_host({0xFD00, 0, 0, 0, 0, 0, 0, 1})
-        :inet_db.del_host({0xFD00, 0, 0, 0, 0, 0, 0, 2})
-        :inet_db.set_lookup(lookup)
-      end)
-
-      %{name: name, v6_name: v6_name}
-    end
-
-    test "gives each connection of a pool the next IPv4 address in turn", %{name: name} do
-      assert Connection.address(name, 0) == {127, 0, 0, 101}
-      assert Connection.address(name, 1) == {127, 0, 0, 102}
-      assert Connection.address(name, 2) == {127, 0, 0, 101}
-    end
-
-    test "resolves IPv6-only hosts in turn", %{v6_name: v6_name} do
-      assert Connection.address(v6_name, 0) == {0xFD00, 0, 0, 0, 0, 0, 0, 1}
-      assert Connection.address(v6_name, 1) == {0xFD00, 0, 0, 0, 0, 0, 0, 2}
-    end
-
-    test "parses IPv4 and IPv6 literals directly" do
-      assert Connection.address("127.0.0.1", 3) == {127, 0, 0, 1}
-      assert Connection.address("::1", 3) == {0, 0, 0, 0, 0, 0, 0, 1}
-    end
-
-    test "falls back to the name itself when resolution fails" do
-      assert Connection.address("urp-pool.invalid", 0) == "urp-pool.invalid"
-    end
-  end
 end

@@ -1,9 +1,11 @@
 defmodule URP.Pool do
   @moduledoc false
 
-  # Pool supervisor (`:rest_for_one`) and job queue. Callers enqueue a job;
-  # idle connections announce themselves and receive the oldest live job whose
-  # `soffice` is free across the cluster, replying to the caller directly.
+  # Pool supervisor (`:one_for_all` over a `DynamicSupervisor` of connections
+  # and this queue/endpoint manager). Resolves `:host` DNS, reconciles live
+  # connections against desired targets (`:auto` or fixed `pool_size`), and
+  # dispatches queued jobs to idle connections whose `soffice` is free across
+  # the cluster.
 
   use GenServer
 
@@ -16,7 +18,17 @@ defmodule URP.Pool do
              name: [type: :any, doc: "Registered name (`t:GenServer.name/0`). Defaults to `URP`."],
              host: [type: :string, default: "localhost", doc: "Hostname or IP of `soffice`."],
              port: [type: :pos_integer, default: 2002, doc: "TCP port of `soffice`."],
-             pool_size: [type: :pos_integer, default: 1, doc: "Connections in the pool."],
+             pool_size: [
+               type: {:or, [{:in, [:auto]}, :pos_integer]},
+               default: 1,
+               doc:
+                 "Connections in the pool, or `:auto` for one per resolved DNS address (updated dynamically)."
+             ],
+             dns_refresh_interval: [
+               type: {:or, [{:in, [:infinity]}, :pos_integer]},
+               default: 5_000,
+               doc: "Interval (ms) to re-resolve `:host` DNS and reconcile connections."
+             ],
              max_queue_size: [
                type: {:or, [{:in, [:infinity]}, :non_neg_integer]},
                default: :infinity,
@@ -35,6 +47,7 @@ defmodule URP.Pool do
              ]
            )
 
+  @type target :: :inet.ip_address() | String.t()
   @type job :: %{fun: (Connection.t() -> term()), deadline: timeout(), timeout: timeout()}
 
   @type status :: %{
@@ -51,22 +64,20 @@ defmodule URP.Pool do
   def start_link(opts) do
     opts = NimbleOptions.validate!(opts, @options)
     {name, opts} = Keyword.pop!(opts, :name)
-    {size, opts} = Keyword.pop!(opts, :pool_size)
-    {max_queue_size, opts} = Keyword.pop!(opts, :max_queue_size)
 
     children = [
       %{
         id: :queue,
-        start:
-          {GenServer, :start_link,
-           [__MODULE__, [max_queue_size: max_queue_size, connections: size], [name: name]]}
+        start: {GenServer, :start_link, [__MODULE__, {:supervised, opts}, [name: name]]}
+      },
+      %{
+        id: :connections,
+        start: {DynamicSupervisor, :start_link, [[strategy: :one_for_one]]},
+        type: :supervisor
       }
-      | for index <- 0..(size - 1)//1 do
-          Supervisor.child_spec({Connection, [pool: name, index: index] ++ opts}, id: index)
-        end
     ]
 
-    Supervisor.start_link(children, strategy: :rest_for_one)
+    Supervisor.start_link(children, strategy: :one_for_all)
   end
 
   @spec run(GenServer.server(), atom(), keyword(), (Connection.t() -> result)) ::
@@ -108,6 +119,9 @@ defmodule URP.Pool do
     :exit, _ -> {:error, URP.Error.exception(reason: :unavailable)}
   end
 
+  @spec register(GenServer.server(), target()) :: :ok
+  def register(pool, target), do: GenServer.cast(pool, {:register, self(), target})
+
   @spec ready(GenServer.server(), Lease.soffice_id()) :: :ok
   def ready(pool, sid \\ make_ref()), do: GenServer.cast(pool, {:ready, sid, self()})
 
@@ -130,25 +144,99 @@ defmodule URP.Pool do
   def expired?(:infinity), do: false
   def expired?(deadline), do: System.monotonic_time(:millisecond) > deadline
 
-  ## Queue callbacks
+  @doc false
+  @spec resolve(String.t()) :: {:ok, [:inet.ip_address(), ...]} | :error
+  def resolve(host) do
+    charlist = String.to_charlist(host)
+
+    case :inet.parse_address(charlist) do
+      {:ok, ip} ->
+        {:ok, [ip]}
+
+      {:error, _} ->
+        with {:error, _} <- :inet.getaddrs(charlist, :inet),
+             {:error, _} <- :inet.getaddrs(charlist, :inet6) do
+          :error
+        else
+          {:ok, [_ | _] = addrs} -> {:ok, addrs |> Enum.uniq() |> Enum.sort()}
+          {:ok, []} -> :error
+        end
+    end
+  end
+
+  @doc false
+  @spec desired_targets([target(), ...], :auto | pos_integer(), %{target() => non_neg_integer()}) ::
+          %{target() => pos_integer()}
+  def desired_targets(addrs, :auto, _current), do: Map.new(addrs, &{&1, 1})
+
+  def desired_targets(addrs, size, current) when is_integer(size) do
+    base = div(size, length(addrs))
+    extra = rem(size, length(addrs))
+
+    addrs
+    |> Enum.sort_by(&{if(Map.get(current, &1, 0) > base, do: 0, else: 1), &1})
+    |> Enum.with_index()
+    |> Map.new(fn {addr, i} -> {addr, base + if(i < extra, do: 1, else: 0)} end)
+    |> Map.reject(fn {_addr, count} -> count == 0 end)
+  end
+
+  ## Callbacks
 
   @impl GenServer
-  def init(opts) do
-    opts = opts || []
+  def init({:supervised, opts}) do
+    {pool_opts, conn_opts} =
+      Keyword.split(opts, [:pool_size, :max_queue_size, :dns_refresh_interval])
 
-    {:ok,
-     %{
-       jobs: :queue.new(),
-       ready: [],
-       held: %{},
-       monitors: %{},
-       watching: %{},
-       waiting_sids: %{},
-       yielded: %{},
-       retrying: false,
-       connections: Keyword.get(opts, :connections, 0),
-       max_queue_size: Keyword.get(opts, :max_queue_size, :infinity)
-     }}
+    state = new_state([conn_opts: conn_opts, host: Keyword.fetch!(conn_opts, :host)] ++ pool_opts)
+    {:ok, state, {:continue, :start}}
+  end
+
+  def init(opts),
+    do: {:ok, new_state(max_queue_size: Keyword.get(opts || [], :max_queue_size, :infinity))}
+
+  defp new_state(overrides) do
+    Map.merge(
+      %{
+        conn_sup: nil,
+        conn_opts: [],
+        host: nil,
+        pool_size: 1,
+        dns_refresh_interval: :infinity,
+        dns_timer: nil,
+        addrs: nil,
+        resolving: false,
+        endpoints: %{},
+        retired: %{},
+        max_queue_size: :infinity,
+        jobs: :queue.new(),
+        ready: [],
+        held: %{},
+        monitors: %{},
+        watching: %{},
+        waiting_sids: %{},
+        yielded: %{},
+        retrying: false
+      },
+      Map.new(overrides)
+    )
+  end
+
+  @impl GenServer
+  def handle_continue(:start, state) do
+    [sup | _] = Process.get(:"$ancestors")
+
+    {:connections, conn_sup, :supervisor, _} =
+      List.keyfind(Supervisor.which_children(sup), :connections, 0)
+
+    state = %{state | conn_sup: conn_sup}
+
+    case :inet.parse_address(String.to_charlist(state.host)) do
+      {:ok, ip} ->
+        {:noreply, reconcile(%{state | addrs: [ip], dns_refresh_interval: :infinity}, [ip])}
+
+      {:error, _} ->
+        {:noreply, trigger_resolve(state)}
+    end
   end
 
   @impl GenServer
@@ -159,7 +247,7 @@ defmodule URP.Pool do
     connected = ready + busy
 
     status = %{
-      connections: max(state.connections, connected),
+      connections: max(map_size(state.endpoints), connected),
       connected: connected,
       ready: ready,
       busy: busy,
@@ -183,16 +271,30 @@ defmodule URP.Pool do
   end
 
   def handle_call({:release, pid}, _from, state) do
-    ready = Enum.reject(state.ready, &match?({^pid, _}, &1))
-    {:reply, :ok, %{state | ready: ready} |> release_held(pid) |> dispatch()}
+    {:reply, :ok,
+     %{state | ready: drop_ready(state.ready, pid)} |> release_held(pid) |> dispatch()}
   end
 
   @impl GenServer
+  def handle_cast({:register, pid, target}, state) do
+    if is_nil(state.conn_sup) or is_map_key(state.endpoints, pid) or
+         is_map_key(state.retired, pid) do
+      {:noreply, state}
+    else
+      state = track_endpoint(state, pid, target)
+      {:noreply, if(state.addrs, do: reconcile(state, state.addrs), else: state)}
+    end
+  end
+
   def handle_cast({:ready, sid, pid}, state) do
     state = release_held(state, pid)
-    monitors = Map.put_new_lazy(state.monitors, pid, fn -> Process.monitor(pid) end)
-    ready = Enum.reject(state.ready, &match?({^pid, _}, &1)) ++ [{pid, sid}]
-    {:noreply, dispatch(%{state | ready: ready, monitors: monitors})}
+
+    if is_nil(state.conn_sup) or is_map_key(state.endpoints, pid) do
+      ready = drop_ready(state.ready, pid) ++ [{pid, sid}]
+      {:noreply, dispatch(%{state | ready: ready, monitors: monitor(state.monitors, pid)})}
+    else
+      {:noreply, dispatch(state)}
+    end
   end
 
   def handle_cast({:requeue, pid, from, job}, state) do
@@ -201,6 +303,24 @@ defmodule URP.Pool do
   end
 
   @impl GenServer
+  def handle_info(:refresh_dns, %{conn_sup: sup} = state) when is_pid(sup),
+    do: {:noreply, trigger_resolve(state)}
+
+  def handle_info(:refresh_dns, state), do: {:noreply, state}
+
+  def handle_info({:dns_resolved, result}, state) do
+    state = %{state | resolving: false}
+
+    state =
+      case result do
+        {:ok, addrs} -> reconcile(%{state | addrs: addrs}, addrs)
+        :error when map_size(state.endpoints) == 0 -> reconcile(state, [state.host])
+        :error -> state
+      end
+
+    {:noreply, schedule_dns_refresh(state)}
+  end
+
   def handle_info({:lease_released, _sid}, state), do: {:noreply, dispatch(state)}
 
   def handle_info({:unyield, sid}, state),
@@ -212,8 +332,6 @@ defmodule URP.Pool do
   def handle_info({:DOWN, ref, :process, pid, _reason}, state) do
     cond do
       state.monitors[pid] == ref ->
-        ready = Enum.reject(state.ready, &match?({^pid, _}, &1))
-
         held =
           case Map.pop(state.held, pid) do
             {nil, held} ->
@@ -224,7 +342,15 @@ defmodule URP.Pool do
               held
           end
 
-        state = %{state | ready: ready, held: held, monitors: Map.delete(state.monitors, pid)}
+        state = %{
+          state
+          | ready: drop_ready(state.ready, pid),
+            held: held,
+            endpoints: Map.delete(state.endpoints, pid),
+            retired: Map.delete(state.retired, pid),
+            monitors: Map.delete(state.monitors, pid)
+        }
+
         {:noreply, dispatch(state, pid)}
 
       state.watching[pid] == ref ->
@@ -234,6 +360,87 @@ defmodule URP.Pool do
         {:noreply, state}
     end
   end
+
+  ## Endpoint reconciliation
+
+  defp trigger_resolve(%{resolving: true} = state), do: state
+
+  defp trigger_resolve(state) do
+    pool = self()
+    host = state.host
+    Task.start(fn -> send(pool, {:dns_resolved, resolve(host)}) end)
+    %{state | resolving: true}
+  end
+
+  defp schedule_dns_refresh(%{dns_refresh_interval: :infinity} = state), do: state
+
+  defp schedule_dns_refresh(state) do
+    if state.dns_timer, do: Process.cancel_timer(state.dns_timer)
+    %{state | dns_timer: Process.send_after(self(), :refresh_dns, state.dns_refresh_interval)}
+  end
+
+  defp reconcile(state, addrs) do
+    by_addr = Enum.group_by(state.endpoints, &elem(&1, 1), &elem(&1, 0))
+    counts = Map.new(by_addr, fn {addr, pids} -> {addr, length(pids)} end)
+    desired = desired_targets(addrs, state.pool_size, counts)
+
+    # Retire removed/surplus endpoints first, preferring idle over busy connections.
+    state =
+      for {addr, pids} <- by_addr,
+          drop = length(pids) - Map.get(desired, addr, 0),
+          drop > 0,
+          pid <-
+            pids
+            |> Enum.sort_by(&if(is_map_key(state.held, &1), do: 1, else: 0))
+            |> Enum.take(drop),
+          reduce: state do
+        acc -> retire_endpoint(acc, pid)
+      end
+
+    for {addr, want} <- desired,
+        add = want - Map.get(counts, addr, 0),
+        add > 0,
+        _ <- 1..add,
+        reduce: state do
+      acc -> start_endpoint(acc, addr)
+    end
+  end
+
+  defp start_endpoint(state, target) do
+    case DynamicSupervisor.start_child(
+           state.conn_sup,
+           {Connection, [pool: self(), target: target] ++ state.conn_opts}
+         ) do
+      {:ok, pid} -> track_endpoint(state, pid, target)
+      _ -> state
+    end
+  catch
+    :exit, _ -> state
+  end
+
+  defp track_endpoint(state, pid, target) do
+    %{
+      state
+      | endpoints: Map.put(state.endpoints, pid, target),
+        monitors: monitor(state.monitors, pid)
+    }
+  end
+
+  defp retire_endpoint(state, pid) do
+    send(pid, :retire)
+
+    %{
+      state
+      | ready: drop_ready(state.ready, pid),
+        endpoints: Map.delete(state.endpoints, pid),
+        retired: Map.put(state.retired, pid, true)
+    }
+  end
+
+  defp monitor(monitors, pid), do: Map.put_new_lazy(monitors, pid, fn -> Process.monitor(pid) end)
+  defp drop_ready(ready, pid), do: Enum.reject(ready, &match?({^pid, _}, &1))
+
+  ## Queue dispatch
 
   defp dispatch(state, dead \\ nil) do
     case :queue.out(state.jobs) do
