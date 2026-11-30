@@ -10,7 +10,7 @@ no Python, no wrappers, no sidecars.
 ## Installation
 
 ```elixir
-{:urp, "~> 0.13"}
+{:urp, "~> 0.14"}
 ```
 
 ## Prerequisites

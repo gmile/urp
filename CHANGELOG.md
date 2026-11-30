@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [v0.14.0] - 2026-11-30
+
 ### Added
 
 - `pool_size: :auto` and `:dns_refresh_interval` (default `5_000` ms) to dynamically reconcile connections against resolved DNS addresses as `soffice` endpoints scale up, scale down, or rotate, while keeping live connections on transient DNS failures.
